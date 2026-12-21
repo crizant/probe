@@ -1506,3 +1506,51 @@ fn first_body_variant_save_preserves_native_graphql_metadata_and_serializes_body
     );
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn deleting_a_variant_keeps_opaque_sibling_order_and_nested_form_properties() {
+    let path = temporary_path("variant-delete-opaque-siblings.yml");
+    fs::write(
+        &path,
+        concat!(
+            "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+            "  - info: { name: HTTP, type: http }\n    http:\n      method: POST\n",
+            "      url: https://example.test/http\n      body:\n",
+            "        - { title: Remove, body: { type: text, data: remove } }\n",
+            "        - { title: Opaque A, body: { type: future-a, data: keep-a } }\n",
+            "        - title: Form\n          selected: true\n          body:\n",
+            "            type: form-urlencoded\n",
+            "            data: [{ name: query, value: old, x-extra: keep-field }]\n",
+            "        - { title: Opaque B, body: { type: future-b, data: keep-b } }\n",
+            "        - { title: Text, body: { type: text, data: keep-text } }\n",
+        ),
+    )
+    .unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let original = loaded
+        .workspace()
+        .request(loaded.request_key("items/0").unwrap())
+        .unwrap();
+    let mut draft = original.clone();
+    let Some(RequestBody::Variants(variants)) = draft.http_body_mut() else {
+        panic!("expected HTTP variants");
+    };
+    probe_core::delete_variant_entry(variants, 0).unwrap();
+    let Body::FormUrlEncoded(fields) = &mut variants[0].body else {
+        panic!("expected form fields");
+    };
+    fields[0].value = "edited".into();
+    let update = RequestUpdate::between(Some(original), &draft).unwrap();
+    loaded.update_request("items/0", &update).unwrap();
+    let yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let sequence = yaml["items"][0]["http"]["body"].as_sequence().unwrap();
+    let titles: Vec<_> = sequence
+        .iter()
+        .map(|entry| entry["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Opaque A", "Form", "Opaque B", "Text"]);
+    assert_eq!(sequence[1]["body"]["data"][0]["value"], "edited");
+    assert_eq!(sequence[1]["body"]["data"][0]["x-extra"], "keep-field");
+    fs::remove_file(path).unwrap();
+}

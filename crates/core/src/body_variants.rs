@@ -263,14 +263,10 @@ pub fn next_default_variant_title<'a>(
     start: usize,
 ) -> String {
     let existing: HashSet<&str> = existing_titles.into_iter().collect();
-    let mut n = start.max(1);
-    loop {
-        let candidate = format!("Variant {n}");
-        if !existing.contains(candidate.as_str()) {
-            return candidate;
-        }
-        n += 1;
-    }
+    (start.max(1)..=usize::MAX)
+        .map(|n| format!("Variant {n}"))
+        .find(|candidate| !existing.contains(candidate.as_str()))
+        .expect("variant title counter exhausted")
 }
 
 /// Generates a non-colliding duplicate title such as `"JSON copy"` or `"JSON copy 2"`.
@@ -284,14 +280,10 @@ pub fn unique_duplicate_variant_title<'a>(
     if !existing.contains(first.as_str()) {
         return first;
     }
-    let mut n = 2usize;
-    loop {
-        let candidate = format!("{source_title} copy {n}");
-        if !existing.contains(candidate.as_str()) {
-            return candidate;
-        }
-        n += 1;
-    }
+    (2..=usize::MAX)
+        .map(|n| format!("{source_title} copy {n}"))
+        .find(|candidate| !existing.contains(candidate.as_str()))
+        .expect("variant title counter exhausted")
 }
 
 /// Returns the short UI/default label for an HTTP body variant type.
