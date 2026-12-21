@@ -676,6 +676,18 @@ impl ProbeApp {
             disk_baselines.entry(new_key).or_insert(persisted);
         }
 
+        // Replay the current detached draft before remapping editor state. The
+        // created request on disk can have fewer variants than the current draft.
+        if let Some(old_key) = detached_key
+            && let Some(&new_key) = key_remaps.get(&old_key)
+            && let Some(mut draft) = old.workspace().request(old_key).cloned()
+            && let Some(target) = workspace.request_mut(new_key)
+        {
+            draft.metadata = target.metadata.clone();
+            let persisted = std::mem::replace(target, draft);
+            disk_baselines.insert(new_key, persisted);
+        }
+
         let baselines = workspace
             .requests()
             .iter()

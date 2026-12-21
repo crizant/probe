@@ -559,6 +559,7 @@ impl ProbeApp {
                 return;
             }
         };
+        let saved_variant_ids = self.request_editor.snapshot_variant_save(key, &draft);
         self.loading = true;
         self.structure_task = Some(cx.spawn_in(window, async move |view, window| {
             let result = window
@@ -571,11 +572,6 @@ impl ProbeApp {
                 view.loading = false;
                 match result {
                     Ok((result, workspace)) => {
-                        let current_draft = view
-                            .loaded_workspace
-                            .as_ref()
-                            .and_then(|loaded| loaded.workspace().request(key))
-                            .cloned();
                         let active_before = view.shell.active_tab();
                         view.detached_requests.remove(&key);
                         let remaps = view.apply_structure_result(
@@ -585,26 +581,8 @@ impl ProbeApp {
                             window,
                             cx,
                         );
-                        if let Some(selector) = result.selector.as_deref()
-                            && let Some(new_key) = view
-                                .loaded_workspace
-                                .as_ref()
-                                .and_then(|loaded| loaded.request_key(selector))
-                            && let Some(loaded) = view.loaded_workspace.as_mut()
-                            && let Some(request) = loaded.request_mut(new_key)
-                        {
-                            let mut saved = draft;
-                            saved.metadata = request.metadata.clone();
-                            match current_draft {
-                                Some(current) => {
-                                    *request = current;
-                                    request.metadata = saved.metadata.clone();
-                                    if *request != saved {
-                                        view.persistence.edited(new_key);
-                                    }
-                                }
-                                None => *request = saved,
-                            }
+                        if let Some(new_key) = remaps.get(&key).copied() {
+                            view.request_editor.acknowledge_saved_variants(new_key, &saved_variant_ids);
                         }
                         if let Some(active_key) =
                             active_before.and_then(|key| remaps.get(&key).copied())

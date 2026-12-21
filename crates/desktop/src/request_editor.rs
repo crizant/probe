@@ -1007,6 +1007,20 @@ impl RequestEditorState {
         self.variant_editors
             .get_mut()
             .retain(|(owner, _, _), _| *owner != key);
+        if let Some(track) = kept_track {
+            let drafts: Vec<_> = self
+                .body_drafts
+                .iter()
+                .filter_map(|(&(owner, vid, kind), body)| {
+                    (owner == key && vid == Some(track.id)).then_some((kind, body.clone()))
+                })
+                .collect();
+            self.body_drafts
+                .retain(|(owner, vid, _), _| *owner != key || vid.is_some());
+            for (kind, body) in drafts {
+                self.body_drafts.insert((key, None, kind), body);
+            }
+        }
         self.body_drafts
             .retain(|(owner, vid, _), _| !(*owner == key && vid.is_some()));
         Ok(())
@@ -1639,6 +1653,25 @@ mod tests {
             panic!("expected restored form body");
         };
         assert_eq!(fields[0].value, "value");
+    }
+
+    #[test]
+    fn collapsing_variants_keeps_selected_body_kind_drafts() {
+        let key = request_key();
+        let mut editor = RequestEditorState::default();
+        let mut request = Request::default();
+        editor.switch_body_kind(key, &mut request, BodyEditorKind::Json);
+        raw_body_mut(&mut request)
+            .unwrap()
+            .push_str("selected draft");
+        editor
+            .create_body_variant(key, &mut request, "Other")
+            .unwrap();
+        editor.select_body_variant(key, &mut request, 0).unwrap();
+        editor.switch_body_kind(key, &mut request, BodyEditorKind::Form);
+        editor.collapse_body_variants(key, &mut request).unwrap();
+        editor.switch_body_kind(key, &mut request, BodyEditorKind::Json);
+        assert_eq!(raw_body_mut(&mut request).unwrap(), "selected draft");
     }
 
     #[test]
