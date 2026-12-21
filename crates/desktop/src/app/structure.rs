@@ -65,6 +65,13 @@ impl ProbeApp {
                     request.kind.protocol()
                 });
             self.request_editor.ensure_available_section(key, protocol);
+            if let Some(request) = self
+                .loaded_workspace
+                .as_ref()
+                .and_then(|loaded| loaded.workspace().request(key))
+            {
+                self.request_editor.sync_variant_tracks(key, request);
+            }
             self.selected_tree_item =
                 (!self.detached_requests.contains(&key)).then_some(WorkspaceItemRef::Request(key));
             self.shell.open_request(key);
@@ -225,17 +232,7 @@ impl ProbeApp {
             return;
         };
         let dirty_count = match self.selected_tree_item {
-            Some(WorkspaceItemRef::Request(key)) => self
-                .loaded_workspace
-                .as_ref()
-                .and_then(|loaded| {
-                    loaded
-                        .workspace()
-                        .request(key)
-                        .map(|request| (key, request))
-                })
-                .is_some_and(|(key, request)| self.persistence.is_dirty(key, request))
-                as usize,
+            Some(WorkspaceItemRef::Request(key)) => self.request_is_dirty(key) as usize,
             Some(WorkspaceItemRef::Folder(key)) => {
                 let mut requests = Vec::new();
                 if let Some(loaded) = &self.loaded_workspace {
@@ -243,12 +240,7 @@ impl ProbeApp {
                 }
                 requests
                     .into_iter()
-                    .filter(|key| {
-                        self.loaded_workspace
-                            .as_ref()
-                            .and_then(|loaded| loaded.workspace().request(*key))
-                            .is_some_and(|request| self.persistence.is_dirty(*key, request))
-                    })
+                    .filter(|key| self.request_is_dirty(*key))
                     .count()
             }
             None => 0,
@@ -684,6 +676,18 @@ impl ProbeApp {
             disk_baselines.entry(new_key).or_insert(persisted);
         }
 
+        // Replay the current detached draft before remapping editor state. The
+        // created request on disk can have fewer variants than the current draft.
+        if let Some(old_key) = detached_key
+            && let Some(&new_key) = key_remaps.get(&old_key)
+            && let Some(mut draft) = old.workspace().request(old_key).cloned()
+            && let Some(target) = workspace.request_mut(new_key)
+        {
+            draft.metadata = target.metadata.clone();
+            let persisted = std::mem::replace(target, draft);
+            disk_baselines.insert(new_key, persisted);
+        }
+
         let baselines = workspace
             .requests()
             .iter()
@@ -761,6 +765,13 @@ impl ProbeApp {
                     request.kind.protocol()
                 });
             self.request_editor.ensure_available_section(key, protocol);
+            if let Some(request) = self
+                .loaded_workspace
+                .as_ref()
+                .and_then(|loaded| loaded.workspace().request(key))
+            {
+                self.request_editor.sync_variant_tracks(key, request);
+            }
             self.shell.open_request(key);
         }
         self.rebuild_visible_tree_rows();

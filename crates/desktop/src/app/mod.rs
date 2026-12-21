@@ -195,6 +195,7 @@ gpui_kit::actions!(
         CloseImportSubmenu,
         SubmitStructureDialog,
         SubmitCreateEnvironmentDialog,
+        SubmitVariantDialog,
         SubmitEnvironmentManagerDialog,
         SubmitSecretValueDialog,
         SubmitCertificateDialog,
@@ -203,6 +204,7 @@ gpui_kit::actions!(
         SubmitApplicationDialogDestructive,
         CancelStructureDialog,
         CancelCreateEnvironmentDialog,
+        CancelVariantDialog,
         CancelEnvironmentManagerDialog,
         DeleteSelectedEnvironment,
         CancelApplicationDialog
@@ -276,6 +278,7 @@ pub(crate) struct ProbeApp {
     structure_dialog_focus: FocusHandle,
     save_folder_dialog_focus: FocusHandle,
     create_environment_dialog_focus: FocusHandle,
+    variant_dialog_focus: FocusHandle,
     environment_manager_dialog_focus: FocusHandle,
     application_dialog_focus: FocusHandle,
     toast_focus_handle: FocusHandle,
@@ -321,6 +324,7 @@ pub(crate) struct ProbeApp {
     // Keep has_active_modal() in sync when adding modal dialog state.
     structure_dialog: Option<StructureDialog>,
     create_environment_dialog: Option<String>,
+    variant_dialog: Option<dialogs::VariantDialog>,
     active_certificate: active_certificate::ActiveCertificate,
     environment_manager_dialog: Option<EnvironmentManagerDialog>,
     secret_value_dialog: Option<secrets::SecretValueDialog>,
@@ -381,6 +385,7 @@ impl ProbeApp {
         self.application_dialog.is_some()
             || self.structure_dialog.is_some()
             || self.create_environment_dialog.is_some()
+            || self.variant_dialog.is_some()
             || self.environment_manager_dialog.is_some()
             || self.secret_value_dialog.is_some()
     }
@@ -430,6 +435,7 @@ impl ProbeApp {
         let structure_dialog_focus = cx.focus_handle();
         let save_folder_dialog_focus = cx.focus_handle();
         let create_environment_dialog_focus = cx.focus_handle();
+        let variant_dialog_focus = cx.focus_handle();
         let environment_manager_dialog_focus = cx.focus_handle();
         let application_dialog_focus = cx.focus_handle();
         let toast_focus_handle = cx.focus_handle();
@@ -446,6 +452,7 @@ impl ProbeApp {
             structure_dialog_focus,
             save_folder_dialog_focus,
             create_environment_dialog_focus,
+            variant_dialog_focus,
             environment_manager_dialog_focus,
             application_dialog_focus,
             toast_focus_handle,
@@ -487,6 +494,7 @@ impl ProbeApp {
             tree_auto_scroll: AutoScroll::default(),
             structure_dialog: None,
             create_environment_dialog: None,
+            variant_dialog: None,
             active_certificate: Default::default(),
             environment_manager_dialog: None,
             secret_value_dialog: None,
@@ -906,6 +914,8 @@ fn bind_platform_hotkeys(cx: &mut App) {
             SubmitCreateEnvironmentDialog,
             Some("CreateEnvironmentDialog"),
         ),
+        KeyBinding::new("enter", SubmitVariantDialog, Some("VariantDialog")),
+        KeyBinding::new("escape", CancelVariantDialog, Some("VariantDialog")),
         KeyBinding::new("enter", SubmitApplicationDialog, Some("ApplicationDialog")),
         KeyBinding::new("escape", CancelApplicationDialog, Some("SettingsDialog")),
         KeyBinding::new("enter", SubmitSecretValueDialog, Some("SecretValueDialog")),
@@ -1079,6 +1089,11 @@ fn bind_platform_hotkeys(cx: &mut App) {
             dialog_submit,
             SubmitStructureDialog,
             Some("(TreeStructureDialog > Input) || (TreeStructureDialog > SaveDestination) || TreeStructureDialog"),
+        ),
+        KeyBinding::new(
+            dialog_submit,
+            SubmitVariantDialog,
+            Some("(VariantDialog > Input) || VariantDialog"),
         ),
         KeyBinding::new(
             dialog_submit,

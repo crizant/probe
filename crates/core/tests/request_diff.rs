@@ -138,7 +138,7 @@ fn diff_rejects_changes_without_persistence_support() {
 }
 
 #[test]
-fn diff_rejects_graphql_variant_metadata_changes() {
+fn diff_round_trips_graphql_variant_metadata_changes_and_rejects_invalid_selection() {
     let base = Request {
         kind: RequestKind::Graphql {
             body: Some(GraphqlBody::Variants(vec![GraphqlBodyVariant {
@@ -159,10 +159,16 @@ fn diff_rejects_graphql_variant_metadata_changes() {
     {
         variants[0].title = "renamed".into();
     }
+    let update = RequestUpdate::between(Some(&base), &current).unwrap();
+    assert_eq!(update.graphql, None);
     assert_eq!(
-        RequestUpdate::between(Some(&base), &current),
-        Err(RequestDiffError::UnsupportedChange("GraphQL body variants"))
+        update.graphql_variant_origins,
+        Some(probe_core::VariantOrigins::FromVariants(vec![Some(0)]))
     );
+    let mut reconstructed = base.clone();
+    update.apply(&mut reconstructed).unwrap();
+    assert_eq!(reconstructed, current);
+
     if let RequestKind::Graphql {
         body: Some(GraphqlBody::Variants(variants)),
     } = &mut current.kind
@@ -180,6 +186,126 @@ fn diff_rejects_graphql_variant_metadata_changes() {
         Err(RequestDiffError::Protocol(
             probe_core::RequestProtocolError::InvalidBodySelection(_)
         ))
+    ));
+
+    // Unrelated edits on an already-invalid variant list must not fail or rewrite variants.
+    let mut url_edited = current.clone();
+    url_edited.url = Some("https://example.test/graphql".into());
+    let url_update = RequestUpdate::between(Some(&current), &url_edited).unwrap();
+    assert!(url_update.graphql_body.is_unchanged());
+    assert_eq!(url_update.graphql, None);
+    assert_eq!(
+        url_update.url,
+        FieldPatch::Set("https://example.test/graphql".into())
+    );
+}
+
+#[test]
+fn body_variant_helpers_cover_lifecycle_and_execution_override() {
+    let json_body = Body::Raw(RawBody {
+        kind: RawBodyKind::Json,
+        data: r#"{"a":1}"#.into(),
+    });
+    let (mut variants, inserted, promoted) = probe_core::promote_to_variants::<BodyVariant>(
+        Some(json_body.clone()),
+        "JSON",
+        "Text",
+        text_body("hello"),
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(promoted);
+    assert_eq!(inserted, 1);
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0].title, "JSON");
+    assert!(!variants[0].selected);
+    assert_eq!(variants[0].body, json_body);
+    assert_eq!(variants[1].title, "Text");
+    assert!(variants[1].selected);
+
+    probe_core::rename_variant_entry(&mut variants, 0, "  Primary  ").unwrap();
+    assert_eq!(variants[0].title, "Primary");
+    assert!(probe_core::rename_variant_entry(&mut variants, 0, "   ").is_err());
+
+    let dup_index = probe_core::duplicate_variant_entry(&mut variants, 0, None, false).unwrap();
+    assert_eq!(dup_index, 1);
+    assert_eq!(variants[1].title, "Primary copy");
+    assert!(!variants[1].selected);
+    assert!(variants[2].selected);
+
+    let req = Request {
+        kind: RequestKind::Http {
+            body: Some(RequestBody::Variants(variants.clone())),
+        },
+        ..Default::default()
+    };
+    let overridden = req
+        .with_selected_body_variant(probe_core::BodyVariantSelector::Title("Primary"))
+        .unwrap();
+    assert_eq!(overridden.selected_http_body().unwrap(), Some(&json_body));
+    assert_eq!(req.selected_http_body().unwrap(), Some(&text_body("hello")));
+
+    let mut duplicate_titles = variants.clone();
+    duplicate_titles[1].title = "Primary".into();
+    let dup_req = Request {
+        kind: RequestKind::Http {
+            body: Some(RequestBody::Variants(duplicate_titles)),
+        },
+        ..Default::default()
+    };
+    assert!(
+        dup_req
+            .with_selected_body_variant(probe_core::BodyVariantSelector::Title("Primary"))
+            .is_err()
+    );
+    assert_eq!(
+        dup_req
+            .with_selected_body_variant(probe_core::BodyVariantSelector::Index(1))
+            .unwrap()
+            .selected_http_body()
+            .unwrap(),
+        Some(&json_body)
+    );
+
+    probe_core::reorder_variant_entry(&mut variants, 2, 0).unwrap();
+    assert_eq!(variants[0].title, "Text");
+    assert!(variants[0].selected);
+
+    // Deleting the selected first variant selects the next sibling.
+    probe_core::delete_variant_entry(&mut variants, 0).unwrap();
+    assert_eq!(variants.len(), 2);
+    assert!(variants[0].selected);
+    assert_eq!(variants[0].title, "Primary");
+
+    // Deleting the selected last variant selects the previous sibling.
+    probe_core::select_variant_entry(&mut variants, 1).unwrap();
+    probe_core::delete_variant_entry(&mut variants, 1).unwrap();
+    assert_eq!(variants.len(), 1);
+    assert!(variants[0].selected);
+
+    // Deleting the final variant is refused.
+    assert!(probe_core::delete_variant_entry(&mut variants, 0).is_err());
+
+    // WebSocket and single-body requests reject body variant overrides.
+    let single = Request {
+        kind: RequestKind::Http {
+            body: Some(RequestBody::Single(json_body)),
+        },
+        ..Default::default()
+    };
+    assert!(
+        single
+            .with_selected_body_variant(probe_core::BodyVariantSelector::Index(0))
+            .is_err()
+    );
+    let ws = Request {
+        kind: RequestKind::WebSocket { message: None },
+        ..Default::default()
+    };
+    assert!(matches!(
+        ws.with_selected_body_variant(probe_core::BodyVariantSelector::Index(0)),
+        Err(RequestProtocolError::UnsupportedField { .. })
     ));
 }
 
@@ -515,4 +641,284 @@ fn reconciliation_keeps_protocol_and_graphql_body_as_one_conflict_unit() {
         Request::reconcile(&baseline, &baseline, &incoming),
         (incoming, vec![])
     );
+}
+
+#[test]
+fn http_body_diff_tracks_variants_through_promotion_rename_reorder_and_collapse() {
+    use probe_core::VariantOrigins::{CollapsedFrom, FromVariants};
+
+    let request = |body| Request {
+        kind: RequestKind::Http { body: Some(body) },
+        ..Request::default()
+    };
+    let variant = |title: &str, data, selected| BodyVariant {
+        title: title.into(),
+        selected,
+        body: text_body(data),
+    };
+    let original = request(RequestBody::Single(text_body("original")));
+    let promoted = request(RequestBody::Variants(vec![
+        variant("New", "new", false),
+        variant("Original", "original", false),
+        variant("Copy", "original", true),
+        variant("Extra", "extra", false),
+    ]));
+    assert_eq!(
+        RequestUpdate::between(Some(&original), &promoted)
+            .unwrap()
+            .body_variant_origins,
+        Some(FromVariants(vec![None, Some(0), None, None]))
+    );
+    assert_eq!(
+        promoted.http_variant_selection(),
+        Some(probe_core::VariantSelectionState::Selected(2))
+    );
+    let mut draft = promoted.clone();
+    *draft.selected_http_body_mut().unwrap().unwrap() = text_body("edited copy");
+    assert_eq!(
+        draft.selected_http_body().unwrap(),
+        Some(&text_body("edited copy"))
+    );
+    assert_eq!(
+        promoted.selected_http_body().unwrap(),
+        Some(&text_body("original"))
+    );
+
+    let edited = request(RequestBody::Variants(vec![
+        variant("Extra", "extra", false),
+        variant("Original", "edited", false),
+        variant("Copy renamed", "original", false),
+        variant("Extra copy", "extra", true),
+        variant("Fresh", "fresh", false),
+    ]));
+    assert_eq!(
+        RequestUpdate::between(Some(&promoted), &edited)
+            .unwrap()
+            .body_variant_origins,
+        Some(FromVariants(vec![Some(3), Some(1), Some(2), None, None]))
+    );
+    assert_eq!(
+        RequestUpdate::between(Some(&promoted), &original)
+            .unwrap()
+            .body_variant_origins,
+        Some(CollapsedFrom(Some(2)))
+    );
+    let nonselected_body = request(RequestBody::Single(text_body("new")));
+    assert_eq!(
+        RequestUpdate::between(Some(&promoted), &nonselected_body)
+            .unwrap()
+            .body_variant_origins,
+        Some(CollapsedFrom(Some(0)))
+    );
+    let fresh = request(RequestBody::Single(text_body("unrelated")));
+    assert_eq!(
+        RequestUpdate::between(Some(&promoted), &fresh)
+            .unwrap()
+            .body_variant_origins,
+        None
+    );
+}
+
+#[test]
+fn graphql_variant_lifecycle_preserves_query_and_patch_scope() {
+    use probe_core::{BodyVariantSelector, GraphqlUpdate, VariantOrigins, VariantSelectionState};
+
+    let request = |body| Request {
+        kind: RequestKind::Graphql { body: Some(body) },
+        ..Request::default()
+    };
+    let original = GraphqlOperation {
+        query: Some("query { original }".into()),
+        ..GraphqlOperation::default()
+    };
+    let alternative = GraphqlOperation {
+        query: Some("query { alternate }".into()),
+        ..GraphqlOperation::default()
+    };
+    let single = request(GraphqlBody::Single(original.clone()));
+    let (mut variants, index, _) = probe_core::promote_to_variants::<GraphqlBodyVariant>(
+        Some(original),
+        "Original",
+        "  Alternate  ",
+        alternative.clone(),
+        Some(1),
+        true,
+    )
+    .unwrap();
+    assert_eq!(index, 1);
+    let promoted = request(GraphqlBody::Variants(variants.clone()));
+    assert_eq!(
+        promoted.graphql_variant_selection(),
+        Some(VariantSelectionState::Selected(1))
+    );
+    assert_eq!(
+        RequestUpdate::between(Some(&single), &promoted)
+            .unwrap()
+            .graphql_variant_origins,
+        Some(VariantOrigins::FromVariants(vec![Some(0), None]))
+    );
+    assert_eq!(
+        RequestUpdate::between(Some(&promoted), &request(GraphqlBody::Single(alternative)))
+            .unwrap()
+            .graphql_variant_origins,
+        Some(VariantOrigins::CollapsedFrom(Some(1)))
+    );
+    assert!(probe_core::resolve_variant_index(&variants, BodyVariantSelector::Index(2)).is_err());
+    assert!(
+        probe_core::add_variant_to_list(
+            &mut variants,
+            "Outside",
+            Default::default(),
+            Some(3),
+            false
+        )
+        .is_err()
+    );
+
+    let mut selected_edit = promoted.clone();
+    selected_edit
+        .apply_graphql_update(&GraphqlUpdate {
+            query: FieldPatch::Set("query { edited }".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let patch = RequestUpdate::between(Some(&promoted), &selected_edit).unwrap();
+    assert!(patch.graphql.is_some());
+    assert!(patch.graphql_body.is_unchanged());
+    let mut applied = promoted.clone();
+    patch.apply(&mut applied).unwrap();
+    assert_eq!(applied, selected_edit);
+
+    probe_core::rename_variant_entry(&mut variants, 1, "Chosen").unwrap();
+    let renamed = request(GraphqlBody::Variants(variants))
+        .with_selected_body_variant(BodyVariantSelector::Title("Original"))
+        .unwrap();
+    let GraphqlBody::Variants(variants) = renamed.graphql().unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(variants[1].title, "Chosen");
+    assert!(!variants[1].selected);
+    assert_eq!(
+        renamed
+            .selected_graphql()
+            .unwrap()
+            .unwrap()
+            .query
+            .as_deref(),
+        Some("query { original }")
+    );
+}
+
+#[test]
+fn variant_selection_and_names_cover_empty_invalid_and_nonfirst_entries() {
+    use probe_core::{VariantSelectionState::*, variant_selection_state};
+
+    for (flags, expected, index, issue) in [
+        (&[][..], Empty, None, Some("empty")),
+        (
+            &[false, false][..],
+            NoneSelected,
+            None,
+            Some("none_selected"),
+        ),
+        (
+            &[true, true][..],
+            MultipleSelected(2),
+            None,
+            Some("multiple_selected"),
+        ),
+        (&[false, false, true][..], Selected(2), Some(2), None),
+    ] {
+        let state = variant_selection_state(flags.iter().copied());
+        assert_eq!(state, expected);
+        assert_eq!(state.selected_index(), index);
+        assert_eq!(state.is_valid(), index.is_some());
+        assert_eq!(state.issue_code(), issue);
+    }
+    assert_eq!(
+        probe_core::next_default_variant_title(["Variant 2", "Variant 3"], 2),
+        "Variant 4"
+    );
+    assert_eq!(
+        probe_core::unique_duplicate_variant_title("JSON", ["JSON", "JSON copy", "JSON copy 2"]),
+        "JSON copy 3"
+    );
+    assert_eq!(
+        probe_core::http_body_type_label(&text_body("payload")),
+        "Text"
+    );
+    assert_eq!(probe_core::next_selected_after_removal(3, 1), Some(1));
+    assert_eq!(probe_core::next_selected_after_removal(3, 3), Some(2));
+    assert_eq!(probe_core::next_selected_after_removal(0, 0), None);
+}
+
+#[test]
+fn body_variant_origins_distinguish_same_title_payloads_and_do_not_reuse_a_match() {
+    let variant = |payload, selected| BodyVariant {
+        title: "Repeated".into(),
+        selected,
+        body: text_body(payload),
+    };
+    let base = RequestBody::Variants(vec![variant("a", true), variant("b", false)]);
+    let draft = RequestBody::Variants(vec![
+        variant("b", true),
+        variant("b", false),
+        variant("a", false),
+    ]);
+    assert_eq!(
+        probe_core::infer_http_variant_origins(Some(&base), Some(&draft)),
+        Some(probe_core::VariantOrigins::FromVariants(vec![
+            Some(1),
+            None,
+            Some(0)
+        ]))
+    );
+}
+
+#[test]
+fn promoting_a_body_without_selecting_the_new_variant_keeps_the_original_selected() {
+    let (variants, _, _) = probe_core::promote_to_variants::<BodyVariant>(
+        Some(text_body("original")),
+        "Original",
+        "Alternative",
+        text_body("variant"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(variants[0].selected);
+    assert!(!variants[1].selected);
+}
+
+#[test]
+fn unchanged_invalid_http_selection_does_not_block_metadata_edits() {
+    let base = Request {
+        kind: RequestKind::Http {
+            body: Some(variants_without_selection()),
+        },
+        ..Request::default()
+    };
+    let mut draft = base.clone();
+    draft.url = Some("https://example.test/edited".into());
+    let patch = RequestUpdate::between(Some(&base), &draft).unwrap();
+    assert!(patch.body.is_unchanged());
+    assert_eq!(
+        patch.url,
+        FieldPatch::Set("https://example.test/edited".into())
+    );
+}
+
+#[test]
+fn full_graphql_body_patch_refuses_http_requests_atomically() {
+    let mut request = Request::default();
+    let patch = RequestUpdate {
+        url: FieldPatch::Set("https://example.test/edited".into()),
+        graphql_body: FieldPatch::Set(GraphqlBody::Single(GraphqlOperation::default())),
+        ..Default::default()
+    };
+    assert_eq!(
+        patch.apply(&mut request),
+        Err(RequestProtocolError::NotGraphql)
+    );
+    assert_eq!(request, Request::default());
 }

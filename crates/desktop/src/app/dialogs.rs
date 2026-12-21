@@ -255,6 +255,24 @@ pub(crate) enum StoredSecretRename {
     Variables,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VariantDialogMode {
+    Create {
+        existing_single_title: Option<String>,
+    },
+    Rename {
+        index: usize,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VariantDialog {
+    pub(crate) key: RequestKey,
+    pub(crate) mode: VariantDialogMode,
+    pub(crate) title: String,
+    pub(crate) error: Option<String>,
+}
+
 pub(crate) enum ApplicationDialog {
     About,
     Settings {
@@ -278,6 +296,16 @@ pub(crate) enum ApplicationDialog {
     DeleteStoredSecret {
         name: String,
         environment: String,
+        detail: String,
+    },
+    DeleteBodyVariant {
+        key: RequestKey,
+        index: usize,
+        title: String,
+        detail: String,
+    },
+    CollapseBodyVariants {
+        key: RequestKey,
         detail: String,
     },
     RenameStoredSecrets {
@@ -381,6 +409,10 @@ impl ApplicationDialog {
             Self::Delete { name, .. } | Self::DeleteEnvironment { name, .. } => {
                 Cow::Owned(format!("Delete “{name}”?"))
             }
+            Self::DeleteBodyVariant { title, .. } => {
+                Cow::Owned(format!("Delete variant “{title}”?"))
+            }
+            Self::CollapseBodyVariants { .. } => Cow::Borrowed("Convert to single body?"),
             Self::DeleteStoredSecret { .. } => Cow::Borrowed("Delete stored value?"),
             Self::RenameStoredSecrets {
                 kind: StoredSecretRename::Environment,
@@ -415,6 +447,8 @@ impl ApplicationDialog {
             }
             Self::Delete { detail, .. }
             | Self::DeleteEnvironment { detail, .. }
+            | Self::DeleteBodyVariant { detail, .. }
+            | Self::CollapseBodyVariants { detail, .. }
             | Self::DeleteStoredSecret { detail, .. }
             | Self::FilesystemConflict { detail, .. }
             | Self::ConfirmPartialImport { detail, .. }
@@ -455,7 +489,10 @@ impl ApplicationDialog {
             Self::Settings { .. } => Some(SETTINGS_DIALOG_ACTIONS),
             Self::About => Some(ABOUT_DIALOG_ACTIONS),
             Self::Unsaved { .. } | Self::UnsavedEnvironment => Some(UNSAVED_DIALOG_ACTIONS),
-            Self::Delete { .. } | Self::DeleteEnvironment { .. } => Some(DELETE_DIALOG_ACTIONS),
+            Self::Delete { .. }
+            | Self::DeleteEnvironment { .. }
+            | Self::DeleteBodyVariant { .. } => Some(DELETE_DIALOG_ACTIONS),
+            Self::CollapseBodyVariants { .. } => Some(COLLAPSE_VARIANTS_DIALOG_ACTIONS),
             Self::DeleteStoredSecret { .. } => Some(DELETE_STORED_VALUE_DIALOG_ACTIONS),
             Self::RenameStoredSecrets { .. } => Some(RENAME_STORED_SECRETS_DIALOG_ACTIONS),
             Self::FilesystemConflict { .. } => Some(FILESYSTEM_CONFLICT_DIALOG_ACTIONS),
@@ -485,6 +522,7 @@ pub(crate) enum ApplicationDialogAction {
     Save,
     Discard,
     Delete,
+    CollapseBodyVariants,
     UseDisk,
     KeepLocal,
     Rename,
@@ -572,6 +610,15 @@ const DELETE_DIALOG_ACTIONS: &[DialogActionSpec] = &[
         "Delete",
         components::DialogActionStyle::Destructive,
         ApplicationDialogAction::Delete,
+    ),
+];
+const COLLAPSE_VARIANTS_DIALOG_ACTIONS: &[DialogActionSpec] = &[
+    CANCEL_DIALOG_ACTION,
+    DialogActionSpec::new(
+        "application-dialog-collapse-variants",
+        "Convert to Single Body",
+        components::DialogActionStyle::Destructive,
+        ApplicationDialogAction::CollapseBodyVariants,
     ),
 ];
 const DELETE_STORED_VALUE_DIALOG_ACTIONS: &[DialogActionSpec] = &[

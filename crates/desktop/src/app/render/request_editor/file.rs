@@ -8,6 +8,10 @@ impl ProbeApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        let variant_suffix = self
+            .request_editor
+            .active_variant_id(key)
+            .map_or_else(String::new, |id| format!("-v{id}"));
         let mut rows = div().flex().flex_col().gap(px(theme.metrics.spacing_2));
         for (index, file) in files.iter().enumerate() {
             let path_view = cx.weak_entity();
@@ -15,6 +19,21 @@ impl ProbeApp {
             let selected_view = cx.weak_entity();
             let remove_view = cx.weak_entity();
             let browse_view = cx.weak_entity();
+            let path_id = if variant_suffix.is_empty() {
+                ElementId::from(("body-file-path", index))
+            } else {
+                ElementId::from(format!("body-file-path-{index}{variant_suffix}"))
+            };
+            let type_id = if variant_suffix.is_empty() {
+                ElementId::from(("body-file-content-type", index))
+            } else {
+                ElementId::from(format!("body-file-content-type-{index}{variant_suffix}"))
+            };
+            let selected_id = if variant_suffix.is_empty() {
+                ElementId::from(("body-file-selected", index))
+            } else {
+                ElementId::from(format!("body-file-selected-{index}{variant_suffix}"))
+            };
             rows =
                 rows.child(
                     components::editor_key_value_row(theme)
@@ -28,7 +47,7 @@ impl ProbeApp {
                                 .child(div().flex_1().min_w(px(0.0)).child(
                                     components::variable_text_input(
                                         theme,
-                                        ("body-file-path", index),
+                                        path_id,
                                         file.file_path.clone(),
                                         "File path",
                                         self.variable_context(cx),
@@ -37,9 +56,10 @@ impl ProbeApp {
                                                 view.edit_request(
                                                     key,
                                                     |request| {
-                                                        if let Some(RequestBody::Single(
-                                                            Body::File(files),
-                                                        )) = request.http_body_mut()
+                                                        if let Some(Body::File(files)) = request
+                                                            .selected_http_body_mut()
+                                                            .ok()
+                                                            .flatten()
                                                             && let Some(file) = files.get_mut(index)
                                                         {
                                                             file.file_path = value.to_string();
@@ -65,31 +85,31 @@ impl ProbeApp {
                         .child(div().flex_1().min_w(px(0.0)).child(
                             components::variable_text_input(
                                 theme,
-                                ("body-file-content-type", index),
+                                type_id,
                                 file.content_type.clone(),
                                 "Content type",
                                 self.variable_context(cx),
                                 move |value, _, input_cx| {
                                     let _ = type_view.update(input_cx, |view, cx| {
                                         view.edit_request(
-                                    key,
-                                    |request| {
-                                        if let Some(RequestBody::Single(Body::File(files))) =
-                                            request.http_body_mut()
-                                            && let Some(file) = files.get_mut(index)
-                                        {
-                                            file.content_type = value.to_string();
-                                        }
-                                    },
-                                    cx,
-                                );
+                                            key,
+                                            |request| {
+                                                if let Some(Body::File(files)) =
+                                                    request.selected_http_body_mut().ok().flatten()
+                                                    && let Some(file) = files.get_mut(index)
+                                                {
+                                                    file.content_type = value.to_string();
+                                                }
+                                            },
+                                            cx,
+                                        );
                                     });
                                 },
                             ),
                         ))
                         .child(components::switch(
                             theme,
-                            ("body-file-selected", index),
+                            selected_id,
                             "Select body file",
                             file.selected,
                             false,
@@ -98,8 +118,8 @@ impl ProbeApp {
                                     view.edit_request(
                                         key,
                                         |request| {
-                                            if let Some(RequestBody::Single(Body::File(files))) =
-                                                request.http_body_mut()
+                                            if let Some(Body::File(files)) =
+                                                request.selected_http_body_mut().ok().flatten()
                                                 && let Some(file) = files.get_mut(index)
                                             {
                                                 file.selected = selected;
@@ -119,8 +139,8 @@ impl ProbeApp {
                                     view.edit_request(
                                         key,
                                         |request| {
-                                            if let Some(RequestBody::Single(Body::File(files))) =
-                                                request.http_body_mut()
+                                            if let Some(Body::File(files)) =
+                                                request.selected_http_body_mut().ok().flatten()
                                                 && index < files.len()
                                             {
                                                 files.remove(index);
@@ -144,8 +164,8 @@ impl ProbeApp {
                     view.edit_request(
                         key,
                         |request| {
-                            if let Some(RequestBody::Single(Body::File(files))) =
-                                request.http_body_mut()
+                            if let Some(Body::File(files)) =
+                                request.selected_http_body_mut().ok().flatten()
                             {
                                 files.push(FileReference {
                                     file_path: String::new(),

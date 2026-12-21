@@ -268,6 +268,8 @@ pub struct RequestUpdate {
     pub path_parameters: Option<Vec<QueryParameter>>,
     /// Replacement for the entire HTTP body, including any variant list.
     pub body: FieldPatch<RequestBody>,
+    /// Optional mapping from updated HTTP body variants back to saved projected indices.
+    pub body_variant_origins: Option<crate::VariantOrigins>,
     /// Replacement for HTTP body content.
     ///
     /// A single body is written directly. An existing variant list keeps every
@@ -275,6 +277,10 @@ pub struct RequestUpdate {
     pub body_content: FieldPatch<Body>,
     /// Authentication change.
     pub authentication: FieldPatch<Authentication>,
+    /// Replacement for the entire native GraphQL body, including any variant list.
+    pub graphql_body: FieldPatch<GraphqlBody>,
+    /// Optional mapping from updated GraphQL body variants back to saved projected indices.
+    pub graphql_variant_origins: Option<crate::VariantOrigins>,
     /// Partial native GraphQL body update.
     pub graphql: Option<GraphqlUpdate>,
     /// Replacement for the selected native WebSocket message.
@@ -307,11 +313,68 @@ impl RequestUpdate {
         {
             return Err(RequestDiffError::UnsupportedChange("request name removal"));
         }
-        let base_operation = base.map(Request::selected_graphql).transpose()?.flatten();
-        let current_operation = current.selected_graphql()?;
-        if base.is_none() && matches!(current.graphql(), Some(GraphqlBody::Variants(_))) {
-            return Err(RequestDiffError::UnsupportedChange("GraphQL body variants"));
+        let base_http = base.and_then(Request::http_body);
+        let current_http = current.http_body();
+        let http_changed = base_http != current_http;
+        if http_changed && matches!(current_http, Some(RequestBody::Variants(_))) {
+            current.selected_http_body()?;
         }
+        let base_graphql = base.and_then(Request::graphql);
+        let current_graphql = current.graphql();
+        let graphql_changed = base_graphql != current_graphql;
+        let (graphql, graphql_body, graphql_variant_origins) = if !graphql_changed {
+            (None, FieldPatch::Unchanged, None)
+        } else {
+            let selected_only = match (base_graphql, current_graphql) {
+                (Some(GraphqlBody::Variants(old)), Some(GraphqlBody::Variants(new))) => {
+                    old.len() == new.len()
+                        && old.iter().zip(new.iter()).all(|(old_v, new_v)| {
+                            old_v.title == new_v.title
+                                && old_v.selected == new_v.selected
+                                && (old_v.selected || old_v.body == new_v.body)
+                        })
+                        && current.selected_graphql().is_ok()
+                }
+                (None | Some(GraphqlBody::Single(_)), None | Some(GraphqlBody::Single(_))) => true,
+                _ => false,
+            };
+            if selected_only && current.kind.is_graphql() {
+                let current_operation = current.selected_graphql()?;
+                (
+                    Some(GraphqlUpdate {
+                        query: current_operation
+                            .map(|operation| FieldPatch::from_optional(operation.query.clone()))
+                            .unwrap_or(FieldPatch::Clear),
+                        variables: current_operation
+                            .map(|operation| FieldPatch::from_optional(operation.variables.clone()))
+                            .unwrap_or_default(),
+                        operation_name: current_operation
+                            .map(|operation| {
+                                FieldPatch::from_optional(operation.operation_name.clone())
+                            })
+                            .unwrap_or_default(),
+                        extensions: current_operation
+                            .map(|operation| {
+                                FieldPatch::from_optional(operation.extensions.clone())
+                            })
+                            .unwrap_or_default(),
+                    }),
+                    FieldPatch::Unchanged,
+                    None,
+                )
+            } else if current.kind.is_graphql() {
+                if matches!(current_graphql, Some(GraphqlBody::Variants(_))) {
+                    current.selected_graphql()?;
+                }
+                (
+                    None,
+                    FieldPatch::from_optional(current_graphql.cloned()),
+                    crate::infer_graphql_variant_origins(base_graphql, current_graphql),
+                )
+            } else {
+                (None, FieldPatch::Unchanged, None)
+            }
+        };
         let websocket_message_changed =
             base.and_then(Request::websocket_message) != current.websocket_message();
         let current_message = if websocket_message_changed {
@@ -373,10 +436,15 @@ impl RequestUpdate {
             path_parameters: (base.map(|request| &request.path_parameters)
                 != Some(&current.path_parameters))
             .then(|| current.path_parameters.clone()),
-            body: if base.and_then(Request::http_body) != current.http_body() {
-                FieldPatch::from_optional(current.http_body().cloned())
+            body: if http_changed {
+                FieldPatch::from_optional(current_http.cloned())
             } else {
                 FieldPatch::Unchanged
+            },
+            body_variant_origins: if http_changed {
+                crate::infer_http_variant_origins(base_http, current_http)
+            } else {
+                None
             },
             body_content: FieldPatch::Unchanged,
             authentication: if base.and_then(|request| request.authentication.as_ref())
@@ -386,29 +454,9 @@ impl RequestUpdate {
             } else {
                 FieldPatch::Unchanged
             },
-            graphql: match &current.kind {
-                RequestKind::Graphql { .. } if base_operation != current_operation => {
-                    Some(GraphqlUpdate {
-                        query: current_operation
-                            .map(|operation| FieldPatch::from_optional(operation.query.clone()))
-                            .unwrap_or(FieldPatch::Clear),
-                        variables: current_operation
-                            .map(|operation| FieldPatch::from_optional(operation.variables.clone()))
-                            .unwrap_or_default(),
-                        operation_name: current_operation
-                            .map(|operation| {
-                                FieldPatch::from_optional(operation.operation_name.clone())
-                            })
-                            .unwrap_or_default(),
-                        extensions: current_operation
-                            .map(|operation| {
-                                FieldPatch::from_optional(operation.extensions.clone())
-                            })
-                            .unwrap_or_default(),
-                    })
-                }
-                _ => None,
-            },
+            graphql_body,
+            graphql_variant_origins,
+            graphql,
             websocket_message: match &current.kind {
                 RequestKind::WebSocket { .. } if websocket_message_changed => {
                     FieldPatch::from_optional(current_message.cloned())
@@ -447,6 +495,7 @@ impl RequestUpdate {
             && self.body.is_unchanged()
             && self.body_content.is_unchanged()
             && self.authentication.is_unchanged()
+            && self.graphql_body.is_unchanged()
             && self.graphql.as_ref().is_none_or(GraphqlUpdate::is_empty)
             && self.websocket_message.is_unchanged()
     }
@@ -463,8 +512,9 @@ impl RequestUpdate {
 
     fn apply_to_candidate(&self, request: &mut Request) -> Result<(), RequestProtocolError> {
         let graphql = self.graphql.as_ref().filter(|update| !update.is_empty());
+        let graphql_body_change = !self.graphql_body.is_unchanged();
         let http_body_change = !self.body.is_unchanged() || !self.body_content.is_unchanged();
-        if graphql.is_some() && !request.kind.is_graphql() {
+        if (graphql.is_some() || graphql_body_change) && !request.kind.is_graphql() {
             return Err(RequestProtocolError::NotGraphql);
         }
         if http_body_change && request.kind.is_graphql() {
@@ -481,7 +531,9 @@ impl RequestUpdate {
                 self.body.apply(body);
                 apply_body_content(body, &self.body_content)?;
             }
-            RequestKind::Graphql { .. } => {}
+            RequestKind::Graphql { body } => {
+                self.graphql_body.apply(body);
+            }
             RequestKind::WebSocket { message } => {
                 apply_websocket_message(message, &self.websocket_message)?;
             }
@@ -912,21 +964,10 @@ impl std::fmt::Display for RequestDiffError {
 impl std::error::Error for RequestDiffError {}
 
 fn selected_http_variant_index(variants: &[BodyVariant]) -> Result<usize, RequestProtocolError> {
-    let mut selected = variants
-        .iter()
-        .enumerate()
-        .filter(|(_, variant)| variant.selected);
-    let (index, _) = selected.next().ok_or_else(|| {
-        RequestProtocolError::InvalidBodySelection(
-            "request body variants have no selected value".to_owned(),
-        )
-    })?;
-    if selected.next().is_some() {
-        return Err(RequestProtocolError::InvalidBodySelection(
-            "request body variants have multiple selected values".to_owned(),
-        ));
-    }
-    Ok(index)
+    crate::selected_variant_index_for(
+        "request body variants",
+        variants.iter().map(|variant| variant.selected),
+    )
 }
 
 fn apply_body_content(
@@ -956,21 +997,10 @@ fn apply_body_content(
 fn selected_websocket_variant_index(
     variants: &[WebSocketMessageVariant],
 ) -> Result<usize, RequestProtocolError> {
-    let mut selected = variants
-        .iter()
-        .enumerate()
-        .filter(|(_, variant)| variant.selected);
-    let (index, _) = selected.next().ok_or_else(|| {
-        RequestProtocolError::InvalidBodySelection(
-            "WebSocket message variants have no selected value".to_owned(),
-        )
-    })?;
-    if selected.next().is_some() {
-        return Err(RequestProtocolError::InvalidBodySelection(
-            "WebSocket message variants have multiple selected values".to_owned(),
-        ));
-    }
-    Ok(index)
+    crate::selected_variant_index_for(
+        "WebSocket message variants",
+        variants.iter().map(|variant| variant.selected),
+    )
 }
 
 fn apply_websocket_message(
@@ -1045,21 +1075,10 @@ impl Request {
     fn selected_graphql_variant_index(
         variants: &[GraphqlBodyVariant],
     ) -> Result<usize, RequestProtocolError> {
-        let mut selected = variants
-            .iter()
-            .enumerate()
-            .filter(|(_, variant)| variant.selected);
-        let (index, _) = selected.next().ok_or_else(|| {
-            RequestProtocolError::InvalidBodySelection(
-                "GraphQL body variants have no selected value".to_owned(),
-            )
-        })?;
-        if selected.next().is_some() {
-            return Err(RequestProtocolError::InvalidBodySelection(
-                "GraphQL body variants have multiple selected values".to_owned(),
-            ));
-        }
-        Ok(index)
+        crate::selected_variant_index_for(
+            "GraphQL body variants",
+            variants.iter().map(|variant| variant.selected),
+        )
     }
 
     /// Returns the selected native GraphQL operation.

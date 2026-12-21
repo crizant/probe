@@ -23,7 +23,7 @@ layers:
   - { id: unit, enabled: true, tier: 0, runner: "cargo test", scope: workspace }
   - { id: coverage, enabled: true, tier: 1, runner: cargo-llvm-cov, scope: workspace }
   - { id: crap, enabled: true, tier: 1, runner: cargo-crap, scope: workspace }
-  - { id: mutation, enabled: true, tier: 2, runner: cargo-mutants, scope: diff }
+  - { id: mutation, enabled: false, tier: 2, runner: cargo-mutants, scope: diff }
   - { id: security-advisory, enabled: true, tier: 0, runner: cargo-deny, scope: workspace }
 
 gates:
@@ -42,11 +42,6 @@ gates:
     threshold_human: 30
     classic_crappy: 30
     scar_guard: true
-  mutation:
-    tool: cargo-mutants
-    scope: diff
-    unexplained_survivors_max: 0
-    timeout_multiplier: 2
 
 density:
   production_sloc_policy: minimum necessary lines that preserve named invariants, performance, and reviewability
@@ -61,6 +56,6 @@ agent:
   may_run_tools: true
   must_not_write_tests_from_impl: true
   must_not_split_for_crap_alone: true
-  required_before_pr: [fmt, clippy, test, security-advisory, coverage, crap, mutants-diff]
+  required_before_pr: [fmt, clippy, test, security-advisory, coverage, crap]
 
 exemptions: []

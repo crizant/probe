@@ -402,6 +402,7 @@ impl ProbeApp {
             prompt: Some("Choose File".into()),
         });
         let workspace_path = self.workspace_path.clone();
+        let expected_variant_id = self.request_editor.active_variant_id(key);
         let view = cx.weak_entity();
 
         window
@@ -426,6 +427,9 @@ impl ProbeApp {
                 };
                 let stored = body_file_path_for_storage(&path, workspace_path.as_deref());
                 let _ = view.update_in(cx, |view, _, cx| {
+                    if view.request_editor.active_variant_id(key) != expected_variant_id {
+                        return;
+                    }
                     view.edit_request(key, |request| apply(request, stored), cx);
                 });
             })
@@ -440,7 +444,7 @@ impl ProbeApp {
         cx: &mut Context<Self>,
     ) {
         self.choose_file_path(key, window, cx, move |request, stored| {
-            if let Some(RequestBody::Single(Body::File(files))) = request.http_body_mut()
+            if let Some(Body::File(files)) = request.selected_http_body_mut().ok().flatten()
                 && let Some(file) = files.get_mut(index)
             {
                 file.file_path = stored;
@@ -456,7 +460,7 @@ impl ProbeApp {
         cx: &mut Context<Self>,
     ) {
         self.choose_file_path(key, window, cx, move |request, stored| {
-            if let Some(RequestBody::Single(Body::Multipart(parts))) = request.http_body_mut()
+            if let Some(Body::Multipart(parts)) = request.selected_http_body_mut().ok().flatten()
                 && let Some(part) = parts.get_mut(index)
             {
                 part.value = MultipartValue::Single(stored);

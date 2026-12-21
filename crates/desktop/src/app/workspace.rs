@@ -1,6 +1,18 @@
 use super::*;
 use probe_opencollection::ItemLocator;
 
+fn variant_count(request: &Request) -> Option<usize> {
+    match &request.kind {
+        probe_core::RequestKind::Http {
+            body: Some(probe_core::RequestBody::Variants(variants)),
+        } => Some(variants.len()),
+        probe_core::RequestKind::Graphql {
+            body: Some(probe_core::GraphqlBody::Variants(variants)),
+        } => Some(variants.len()),
+        _ => None,
+    }
+}
+
 impl ProbeApp {
     pub(super) fn recover_committed_save(
         &mut self,
@@ -297,6 +309,17 @@ impl ProbeApp {
         self.failed_environment_saves.clear();
         self.environment_save_workspace_path = None;
         self.restore_selected_environment();
+        if let Some(loaded) = self.loaded_workspace.as_ref() {
+            for located in loaded.requests() {
+                if let Some(request) = loaded.workspace().request(located.key())
+                    && (request.http_variant_selection().is_some()
+                        || request.graphql_variant_selection().is_some())
+                {
+                    self.request_editor
+                        .sync_variant_tracks(located.key(), request);
+                }
+            }
+        }
         self.rebuild_visible_tree_rows();
         self.clear_toasts();
     }
@@ -571,6 +594,7 @@ impl ProbeApp {
         self.structure_dialog = None;
         self.curl_parse_task = None;
         self.create_environment_dialog = None;
+        self.variant_dialog = None;
         self.dismiss_transient_surfaces();
         self.application_dialog = Some(dialog);
         self.application_dialog_focus.focus(window, cx);
@@ -715,6 +739,20 @@ impl ProbeApp {
             ) => {
                 self.delete_environment(name, window, cx);
                 self.restore_environment_manager_focus(window, cx);
+            }
+            (
+                ApplicationDialog::DeleteBodyVariant { key, index, .. },
+                ApplicationDialogAction::Delete,
+            ) => {
+                self.confirm_delete_body_variant(key, index, cx);
+                self.focus_handle.focus(window, cx);
+            }
+            (
+                ApplicationDialog::CollapseBodyVariants { key, .. },
+                ApplicationDialogAction::CollapseBodyVariants,
+            ) => {
+                self.confirm_collapse_body_variants(key, cx);
+                self.focus_handle.focus(window, cx);
             }
             (
                 ApplicationDialog::DeleteStoredSecret {
@@ -917,6 +955,7 @@ impl ProbeApp {
         self.structure_dialog = None;
         self.curl_parse_task = None;
         self.create_environment_dialog = None;
+        self.variant_dialog = None;
         self.discard_environment_manager_dialog();
         self.application_dialog = None;
         self.pending_application_dialogs.clear();
@@ -1066,6 +1105,81 @@ impl ProbeApp {
                     .invalidate_changed_editors(*previous_key, previous, current);
             }
         }
+        let variant_dialog_valid = |dialog: &dialogs::VariantDialog,
+                                    remaps: &BTreeMap<RequestKey, RequestKey>,
+                                    old: &LoadedWorkspace,
+                                    new: &LoadedWorkspace|
+         -> Option<RequestKey> {
+            let new_key = remaps.get(&dialog.key).copied()?;
+            let (previous, current) = old
+                .workspace()
+                .request(dialog.key)
+                .zip(new.workspace().request(new_key))?;
+            if previous.kind != current.kind {
+                return None;
+            }
+            if let dialogs::VariantDialogMode::Rename { index } = dialog.mode {
+                let len = variant_count(current)?;
+                if index >= len {
+                    return None;
+                }
+            }
+            Some(new_key)
+        };
+        let next_variant_dialog = self.variant_dialog.take().and_then(|mut dialog| {
+            let new_key = variant_dialog_valid(&dialog, &remaps, old, &workspace)?;
+            dialog.key = new_key;
+            Some(dialog)
+        });
+        let remap_app_dialog = |dialog: ApplicationDialog| -> Option<ApplicationDialog> {
+            match dialog {
+                ApplicationDialog::DeleteBodyVariant {
+                    key,
+                    index,
+                    title,
+                    detail,
+                } => {
+                    let new_key = remaps.get(&key).copied()?;
+                    let (previous, current) = old
+                        .workspace()
+                        .request(key)
+                        .zip(workspace.workspace().request(new_key))?;
+                    if previous.kind != current.kind || index >= variant_count(current)? {
+                        return None;
+                    }
+                    Some(ApplicationDialog::DeleteBodyVariant {
+                        key: new_key,
+                        index,
+                        title,
+                        detail,
+                    })
+                }
+                ApplicationDialog::CollapseBodyVariants { key, detail } => {
+                    let new_key = remaps.get(&key).copied()?;
+                    let (previous, current) = old
+                        .workspace()
+                        .request(key)
+                        .zip(workspace.workspace().request(new_key))?;
+                    let valid = current
+                        .http_variant_selection()
+                        .or_else(|| current.graphql_variant_selection())
+                        .is_some_and(probe_core::VariantSelectionState::is_valid);
+                    if previous.kind != current.kind || !valid {
+                        return None;
+                    }
+                    Some(ApplicationDialog::CollapseBodyVariants {
+                        key: new_key,
+                        detail,
+                    })
+                }
+                other => Some(other),
+            }
+        };
+        self.application_dialog = self.application_dialog.take().and_then(remap_app_dialog);
+        self.pending_application_dialogs = std::mem::take(&mut self.pending_application_dialogs)
+            .into_iter()
+            .filter_map(remap_app_dialog)
+            .collect();
         self.detached_requests.remap(&remaps);
         self.persistence.reset(baselines);
         self.loaded_workspace = Some(workspace);
@@ -1076,6 +1190,7 @@ impl ProbeApp {
         self.websocket.remap_requests(&remaps);
         self.response_viewer.remap_requests(&remaps);
         self.request_editor.remap_requests(&remaps);
+        self.variant_dialog = next_variant_dialog;
         self.send_and_save_targets.retain(|_, key| {
             remaps.get(key).is_some_and(|new_key| {
                 *key = *new_key;
@@ -1106,6 +1221,15 @@ impl ProbeApp {
             _ => {}
         }
         self.restore_shell_selectors(&folder_remaps, &remaps, selectors);
+        if let Some(loaded) = self.loaded_workspace.as_ref() {
+            for tab in self.shell.open_tabs() {
+                if let crate::shell::OpenTab::Request(key) = *tab
+                    && let Some(request) = loaded.workspace().request(key)
+                {
+                    self.request_editor.sync_variant_tracks(key, request);
+                }
+            }
+        }
         for (old_key, selection) in certificate_overrides {
             if let Some(key) = remaps.get(&old_key) {
                 self.shell.set_certificate_override(*key, selection);

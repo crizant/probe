@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod arena;
+mod body_variants;
 mod client_certificate;
 mod collection;
 mod environment;
@@ -17,6 +18,15 @@ mod request_resolution;
 mod secret;
 mod workspace;
 
+pub use body_variants::{
+    BodyVariantItem, BodyVariantSelector, VariantOrigins, VariantSelectionState,
+    add_variant_to_list, default_http_variant_body, delete_variant_entry, duplicate_variant_entry,
+    http_body_type_label, infer_graphql_variant_origins, infer_http_variant_origins,
+    next_default_variant_title, next_selected_after_removal, promote_to_variants,
+    rename_variant_entry, reorder_variant_entry, resolve_variant_index, select_variant_entry,
+    selected_variant_index_for, unique_duplicate_variant_title, validate_variant_title,
+    variant_selection_state,
+};
 pub use client_certificate::{ClientCertificate, client_certificate_domain_matches};
 pub use collection::{
     Author, Collection, CollectionItem, CollectionMetadata, CollectionUpdate, Documentation,

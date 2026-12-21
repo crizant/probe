@@ -41,7 +41,15 @@ probe collection unset <path> [--summary] [--docs] [--json]
 probe request list <path> [--json]
 probe request get <path> <selector> [--environment <name>] [--strict-variables] [--json]
 probe request variables <path> <selector> [--environment <name>] [--json]
-probe request run <path> <selector> [--environment <name>] [--strict-variables] [--var <name=value>]... [--secret-provider env] [--output <file>] [--show-headers] [--dry-run] [--assert <expr>]... [--no-assertions] [--send <text>]... [--max-messages <n>] [--timeout <seconds>] [--json]
+probe request run <path> <selector> [--environment <name>] [--strict-variables] [--var <name=value>]... [--variant <title> | --variant-index <n>] [--secret-provider env] [--output <file>] [--show-headers] [--dry-run] [--assert <expr>]... [--no-assertions] [--send <text>]... [--max-messages <n>] [--timeout <seconds>] [--json]
+probe request variant list <path|-> <selector> [--json]
+probe request variant create <path> <selector> --title <title> [--body <json-object>] [--graphql-query <text>] [--graphql-variables <json-object-or-null>] [--graphql-operation-name <json-string-or-null>] [--graphql-extensions <json-object-or-null>] [--existing-title <title>] [--index <index>] [--select] [--json]
+probe request variant rename <path> <selector> (--variant <title> | --variant-index <n>) --title <new-title> [--json]
+probe request variant duplicate <path> <selector> (--variant <title> | --variant-index <n>) [--title <new-title>] [--select] [--json]
+probe request variant select <path> <selector> (--variant <title> | --variant-index <n>) [--json]
+probe request variant reorder <path> <selector> (--variant <title> | --variant-index <n>) --index <index> [--json]
+probe request variant delete <path> <selector> (--variant <title> | --variant-index <n>) [--json]
+probe request variant collapse <path> <selector> [--variant <title> | --variant-index <n>] [--json]
 probe request set <path> <selector> [--name <name>] [--method <method>] [--url <url>] [--description <text>] [--description-json <json>] [--docs <text>] [--headers <json-array-or-null>] [--query-parameters <json-array-or-null>] [--path-parameters <json-array-or-null>] [--body <json-object-or-null>] [--auth <json-or-null>] [--graphql-query <text>] [--graphql-variables <json-object-or-null>] [--graphql-operation-name <json-string-or-null>] [--graphql-extensions <json-object-or-null>] [--json]
 probe request unset <path> <selector> [--description] [--docs] [--json]
 probe request create <path> --name <name> [--parent <folder>] [--index <index>] [--method <method>] [--url <url>] [--type http|graphql] [--headers <json-array-or-null>] [--query-parameters <json-array-or-null>] [--path-parameters <json-array-or-null>] [--body <json-object-or-null>] [--auth <json-or-null>] [--graphql-query <text>] [--graphql-variables <json-object-or-null>] [--graphql-operation-name <json-string-or-null>] [--graphql-extensions <json-object-or-null>] [--json]
@@ -417,11 +425,49 @@ An HTTP body is a JSON object with `type` and `data`. The types are `json`,
 types store `data` as a string. Form bodies store an array of `{name, value,
 disabled}` fields. Multipart parts use `type` `text` or `file`, a string or
 string-array `value`, and an optional `contentType`. Each file-body entry
-requires `filePath`, `contentType`, and boolean `selected`. When the saved body
-is already a variant list, `--body` updates only the selected variant's body and
-keeps every variant's title and selected flag. `--body null` removes the whole
-body, including a variant list. The CLI does not add, remove, rename, or
-reselect variants.
+requires `filePath`, `contentType`, and boolean `selected`. When the saved body is already a variant list, `--body` updates only the selected
+variant's body and keeps every variant's title and selected flag. `--body null`
+removes the whole body, including a variant list. Use `probe request variant` to
+list, create, rename, duplicate, select, reorder, delete, or collapse HTTP and
+native GraphQL body variants. Probe preserves unknown YAML properties on retained
+variants and preserves unsupported siblings in the list. Probe rejects a
+collapse that would discard an unsupported variant or a change that would
+conflict with an unsupported selected variant.
+
+`request variant list` also succeeds on imported requests with invalid variant
+selections (empty list, none selected, or multiple selected), reporting
+`validSelection: false` and `selectionIssue` (`empty`, `none_selected`, or
+`multiple_selected`) so you can inspect and repair them. `request variant create`
+is permitted on an `empty` variant list (creating and selecting the first variant);
+`create`, `duplicate`, `delete`, and `collapse` refuse to mutate `none_selected`
+or `multiple_selected` lists until they are repaired with `request variant select`.
+When converting a single body to variants with `request variant create`, the
+existing body is preserved as a named variant (`--existing-title`, defaulting to
+the HTTP body type label or `Default` for GraphQL). Deleting the selected variant
+selects an adjacent variant; deleting the last remaining variant is rejected—use
+`request variant collapse` to convert back to a single body.
+
+Invalid CLI arguments on `request variant`—such as empty or whitespace-only
+`--title` / `--existing-title`, deleting the last remaining variant, or
+wrong-protocol flags—return `invalid_arguments` (exit 2); out-of-bounds `--index`
+values on `create` or `reorder` return `invalid_index` (exit 2). Persisted
+variant-state or target-resolution failures—missing variants, `none_selected` /
+`multiple_selected`, unknown or ambiguous `--variant` titles, and out-of-bounds
+`--variant-index` targets—return `request_configuration` (exit 5) without
+modifying the file.
+
+`request run` accepts `--variant <title>` or `--variant-index <n>` (mutually
+exclusive) to execute an HTTP or native GraphQL request with a specific body
+variant without modifying the persisted selection. Both flags work with
+`--dry-run` and are rejected for WebSocket requests (`invalid_arguments`, exit 2).
+Missing/ambiguous titles, out-of-bounds `--variant-index`, and requests without
+body variants return `request_configuration` (exit 5).
+
+`request variant --json` documents return `schemaVersion`, `selector`, `type`,
+`mode` (`none`, `single`, or `variants`), `validSelection`, `selectionIssue`,
+`selectedIndex`, and `variants` (each entry containing `index`, `title`,
+`selected`, and `body` for HTTP or `graphql` for GraphQL), plus `operation` on
+mutating subcommands.
 
 Authentication writes accept the JSON string `"inherit"`, or a JSON object for
 `basic` (`username`, `password`), `bearer` (`token`), or `apikey` (`key`,

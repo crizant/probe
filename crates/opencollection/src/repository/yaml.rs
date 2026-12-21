@@ -1,7 +1,8 @@
 use probe_core::{
-    Authentication, AuthenticationKind, AuthenticationValue, Body, Documentation, FieldPatch,
-    FileReference, FormField, Header, MultipartPart, MultipartPartKind, MultipartValue,
-    QueryParameter, RawBodyKind, RequestBody, WebSocketMessage, WebSocketMessageSet,
+    Authentication, AuthenticationKind, AuthenticationValue, Body, BodyVariantItem, Documentation,
+    FieldPatch, FileReference, FormField, GraphqlBody, GraphqlOperation, Header, MultipartPart,
+    MultipartPartKind, MultipartValue, QueryParameter, RawBodyKind, RequestBody,
+    RequestProtocolError, VariantOrigins, WebSocketMessage, WebSocketMessageSet,
 };
 use serde_yaml_ng::Value;
 
@@ -213,16 +214,374 @@ pub(super) fn request_body_value(body: &RequestBody) -> Value {
         RequestBody::Variants(variants) => Value::Sequence(
             variants
                 .iter()
+                .map(|variant| build_variant_value(None, variant, |_, _| {}, body_value))
+                .collect(),
+        ),
+    }
+}
+
+pub(super) fn graphql_body_value(body: &GraphqlBody) -> Value {
+    match body {
+        GraphqlBody::Single(operation) => graphql_operation_value(operation),
+        GraphqlBody::Variants(variants) => Value::Sequence(
+            variants
+                .iter()
                 .map(|variant| {
-                    map([
-                        ("title", Value::String(variant.title.clone())),
-                        ("selected", Value::Bool(variant.selected)),
-                        ("body", body_value(&variant.body)),
-                    ])
+                    build_variant_value(None, variant, |_, _| {}, graphql_operation_value)
                 })
                 .collect(),
         ),
     }
+}
+
+pub(super) fn graphql_operation_value(operation: &GraphqlOperation) -> Value {
+    let mut value = serde_yaml_ng::Mapping::new();
+    apply_graphql_operation_fields(&mut value, operation);
+    Value::Mapping(value)
+}
+
+fn apply_graphql_operation_fields(
+    mapping: &mut serde_yaml_ng::Mapping,
+    operation: &GraphqlOperation,
+) {
+    set_optional(mapping, "query", operation.query.clone().map(Value::String));
+    set_optional(
+        mapping,
+        "variables",
+        operation.variables.as_ref().map(|variables| {
+            Value::String(serde_json::Value::Object(variables.clone()).to_string())
+        }),
+    );
+    set_optional(
+        mapping,
+        "operationName",
+        operation.operation_name.clone().map(Value::String),
+    );
+    set_optional(
+        mapping,
+        "extensions",
+        operation.extensions.as_ref().map(|extensions| {
+            Value::String(serde_json::Value::Object(extensions.clone()).to_string())
+        }),
+    );
+}
+
+fn merge_graphql_operation_value(existing: &mut Value, operation: &GraphqlOperation) {
+    if let Value::Mapping(mapping) = existing {
+        apply_graphql_operation_fields(mapping, operation);
+    } else {
+        *existing = graphql_operation_value(operation);
+    }
+}
+
+pub(super) fn merge_http_body_value(existing: &mut Value, body: &Body) {
+    let mut replacement = body_value(body);
+    let same_type = existing.get("type") == replacement.get("type");
+    if same_type {
+        merge_yaml(&mut replacement, existing.clone());
+    } else if let (Value::Mapping(new_map), Value::Mapping(old_map)) =
+        (&mut replacement, existing.clone())
+    {
+        for (key, value) in old_map {
+            if !new_map.contains_key(&key) {
+                new_map.insert(key, value);
+            }
+        }
+    }
+    *existing = replacement;
+}
+
+fn is_supported_http_body(value: &Value) -> bool {
+    value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "json" | "text" | "xml" | "sparql" | "form-urlencoded" | "multipart-form" | "file"
+            )
+        })
+}
+
+fn is_supported_http_variant(value: &Value) -> bool {
+    value.get("body").is_some_and(is_supported_http_body)
+}
+
+fn variant_origin_slice(
+    origins: Option<&VariantOrigins>,
+    variant_count: usize,
+) -> Result<Option<&[Option<usize>]>, RequestProtocolError> {
+    match origins {
+        Some(VariantOrigins::FromVariants(list)) if list.len() != variant_count => {
+            Err(RequestProtocolError::InvalidBodySelection(
+                "body variant origins must match the number of variants".into(),
+            ))
+        }
+        Some(VariantOrigins::FromVariants(list)) => Ok(Some(list)),
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn merge_http_body_patch(
+    existing: Option<&Value>,
+    body: &RequestBody,
+    origins: Option<&VariantOrigins>,
+) -> Result<Value, RequestProtocolError> {
+    let unsupported =
+        |message: &str| RequestProtocolError::InvalidBodySelection(message.to_owned());
+    Ok(match (existing, body) {
+        (Some(Value::Sequence(existing_variants)), RequestBody::Variants(variants)) => {
+            if variants.iter().any(|variant| variant.selected)
+                && existing_variants.iter().any(|entry| {
+                    !is_supported_http_variant(entry)
+                        && entry.get("selected").and_then(Value::as_bool) == Some(true)
+                })
+            {
+                return Err(unsupported(
+                    "cannot save a body variant selection while an unsupported body variant is selected",
+                ));
+            }
+            merge_variant_sequence(
+                existing_variants,
+                variants,
+                variant_origin_slice(origins, variants.len())?,
+                is_supported_http_variant,
+                merge_http_body_value,
+                body_value,
+            )
+        }
+        (Some(existing_single @ Value::Mapping(_)), RequestBody::Variants(variants)) => {
+            if !is_supported_http_body(existing_single) {
+                return Err(unsupported(
+                    "cannot create body variants from an unsupported HTTP body type",
+                ));
+            }
+            let origin_slice = variant_origin_slice(origins, variants.len())?;
+            Value::Sequence(
+                variants
+                    .iter()
+                    .enumerate()
+                    .map(|(index, variant)| {
+                        let mut variant_mapping = serde_yaml_ng::Mapping::new();
+                        variant_mapping
+                            .insert(string_key("title"), Value::String(variant.title.clone()));
+                        if variant.selected {
+                            variant_mapping.insert(string_key("selected"), Value::Bool(true));
+                        }
+                        let is_origin = origin_slice
+                            .and_then(|list| list[index])
+                            .is_some_and(|origin| origin == 0);
+                        let body_yaml = if is_origin {
+                            let mut body_yaml = existing_single.clone();
+                            merge_http_body_value(&mut body_yaml, &variant.body);
+                            body_yaml
+                        } else {
+                            body_value(&variant.body)
+                        };
+                        variant_mapping.insert(string_key("body"), body_yaml);
+                        Value::Mapping(variant_mapping)
+                    })
+                    .collect(),
+            )
+        }
+        (Some(Value::Sequence(existing_variants)), RequestBody::Single(body)) => {
+            if existing_variants
+                .iter()
+                .any(|entry| !is_supported_http_variant(entry))
+            {
+                return Err(unsupported(
+                    "cannot convert to a single body because the list contains unsupported body variants",
+                ));
+            }
+            let origin =
+                collapsed_origin_body(existing_variants, origins, is_supported_http_variant);
+            if let Some(mut body_yaml) = origin.cloned() {
+                merge_http_body_value(&mut body_yaml, body);
+                body_yaml
+            } else {
+                body_value(body)
+            }
+        }
+        (Some(existing_single), RequestBody::Single(body)) => {
+            let mut body_yaml = existing_single.clone();
+            merge_http_body_value(&mut body_yaml, body);
+            body_yaml
+        }
+        (_, body) => request_body_value(body),
+    })
+}
+
+pub(super) fn merge_graphql_body_patch(
+    existing: Option<&Value>,
+    body: &GraphqlBody,
+    origins: Option<&VariantOrigins>,
+) -> Result<Value, RequestProtocolError> {
+    Ok(match (existing, body) {
+        (Some(Value::Sequence(existing_variants)), GraphqlBody::Variants(variants)) => {
+            merge_variant_sequence(
+                existing_variants,
+                variants,
+                variant_origin_slice(origins, variants.len())?,
+                |_| true,
+                merge_graphql_operation_value,
+                graphql_operation_value,
+            )
+        }
+        (Some(existing_single @ Value::Mapping(_)), GraphqlBody::Variants(variants)) => {
+            let origin_slice = variant_origin_slice(origins, variants.len())?;
+            Value::Sequence(
+                variants
+                    .iter()
+                    .enumerate()
+                    .map(|(index, variant)| {
+                        let mut variant_mapping = serde_yaml_ng::Mapping::new();
+                        variant_mapping
+                            .insert(string_key("title"), Value::String(variant.title.clone()));
+                        if variant.selected {
+                            variant_mapping.insert(string_key("selected"), Value::Bool(true));
+                        }
+                        let body_yaml = if origin_slice
+                            .and_then(|list| list[index])
+                            .is_some_and(|origin| origin == 0)
+                        {
+                            let mut body_yaml = existing_single.clone();
+                            merge_graphql_operation_value(&mut body_yaml, &variant.body);
+                            body_yaml
+                        } else {
+                            graphql_operation_value(&variant.body)
+                        };
+                        variant_mapping.insert(string_key("body"), body_yaml);
+                        Value::Mapping(variant_mapping)
+                    })
+                    .collect(),
+            )
+        }
+        (Some(Value::Sequence(existing_variants)), GraphqlBody::Single(operation)) => {
+            if let Some(mut body_yaml) =
+                collapsed_origin_body(existing_variants, origins, |_| true).cloned()
+            {
+                merge_graphql_operation_value(&mut body_yaml, operation);
+                body_yaml
+            } else {
+                graphql_operation_value(operation)
+            }
+        }
+        (Some(existing_single), GraphqlBody::Single(operation)) => {
+            let mut body_yaml = existing_single.clone();
+            merge_graphql_operation_value(&mut body_yaml, operation);
+            body_yaml
+        }
+        (_, body) => graphql_body_value(body),
+    })
+}
+
+fn collapsed_origin_body<'a>(
+    existing: &'a [Value],
+    origins: Option<&VariantOrigins>,
+    is_projected: impl Fn(&Value) -> bool,
+) -> Option<&'a Value> {
+    let projected: Vec<&Value> = existing
+        .iter()
+        .filter(|value| is_projected(value))
+        .collect();
+    let index = match origins {
+        Some(VariantOrigins::CollapsedFrom(index)) => *index,
+        _ => {
+            let mut selected = projected.iter().enumerate().filter(|(_, value)| {
+                value
+                    .as_mapping()
+                    .and_then(|mapping| mapping.get("selected"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            });
+            let (first, _) = selected.next()?;
+            if selected.next().is_some() {
+                None
+            } else {
+                Some(first)
+            }
+        }
+    }?;
+    projected.get(index)?.get("body")
+}
+
+fn merge_variant_sequence<T: BodyVariantItem>(
+    existing: &[Value],
+    variants: &[T],
+    origin_slice: Option<&[Option<usize>]>,
+    is_projected: impl Fn(&Value) -> bool,
+    merge_body: impl Fn(&mut Value, &T::Value),
+    new_body: impl Fn(&T::Value) -> Value,
+) -> Value {
+    let projected_yaml_indices: Vec<usize> = existing
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, value)| is_projected(value).then_some(idx))
+        .collect();
+    let surviving_origins: std::collections::HashSet<usize> = origin_slice
+        .into_iter()
+        .flatten()
+        .filter_map(|origin| *origin)
+        .collect();
+
+    let mut rendered: Vec<Value> = variants
+        .iter()
+        .enumerate()
+        .map(|(index, variant)| {
+            let origin = origin_slice
+                .and_then(|list| list[index])
+                .and_then(|proj_idx| projected_yaml_indices.get(proj_idx).copied())
+                .and_then(|yaml_idx| existing.get(yaml_idx));
+            build_variant_value(origin, variant, &merge_body, &new_body)
+        })
+        .collect();
+
+    let mut rendered_iter = rendered.drain(..);
+    let mut output = Vec::with_capacity(existing.len().max(variants.len()));
+    let mut projected_idx = 0usize;
+    let use_all_projected_slots = origin_slice.is_none();
+
+    for entry in existing {
+        if !is_projected(entry) {
+            output.push(entry.clone());
+            continue;
+        }
+        let keep_slot = use_all_projected_slots || surviving_origins.contains(&projected_idx);
+        projected_idx += 1;
+        if keep_slot && let Some(next) = rendered_iter.next() {
+            output.push(next);
+        }
+    }
+    output.extend(rendered_iter);
+    Value::Sequence(output)
+}
+
+fn build_variant_value<T: BodyVariantItem>(
+    origin: Option<&Value>,
+    variant: &T,
+    merge_body: impl Fn(&mut Value, &T::Value),
+    new_body: impl Fn(&T::Value) -> Value,
+) -> Value {
+    let mut mapping = origin
+        .and_then(Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+    mapping.insert(
+        string_key("title"),
+        Value::String(variant.title().to_owned()),
+    );
+    let selected_key = string_key("selected");
+    if mapping.contains_key(&selected_key) || variant.selected() {
+        mapping.insert(selected_key, Value::Bool(variant.selected()));
+    }
+    let body_key = string_key("body");
+    match mapping.get_mut(&body_key) {
+        Some(existing_body) => merge_body(existing_body, variant.value()),
+        None => {
+            mapping.insert(body_key, new_body(variant.value()));
+        }
+    }
+    Value::Mapping(mapping)
 }
 
 pub(super) fn websocket_message_set_value(message: &WebSocketMessageSet) -> Value {

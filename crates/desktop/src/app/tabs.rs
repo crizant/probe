@@ -277,14 +277,12 @@ impl ProbeApp {
         let Some(loaded) = &self.loaded_workspace else {
             return Vec::new();
         };
-        let mut dirty = self
-            .persistence
-            .dirty_keys(loaded.requests().iter().filter_map(|located| {
-                loaded
-                    .workspace()
-                    .request(located.key())
-                    .map(|request| (located.key(), request))
-            }));
+        let mut dirty = loaded
+            .requests()
+            .iter()
+            .map(|located| located.key())
+            .filter(|key| self.request_is_dirty(*key))
+            .collect::<Vec<_>>();
         dirty.extend(self.detached_requests.iter().copied());
         dirty
     }
@@ -296,7 +294,11 @@ impl ProbeApp {
         self.loaded_workspace
             .as_ref()
             .and_then(|loaded| loaded.workspace().request(key))
-            .is_some_and(|request| self.persistence.is_dirty(key, request))
+            .is_some_and(|request| self.request_draft_is_dirty(key, request))
+    }
+
+    pub(super) fn request_draft_is_dirty(&self, key: RequestKey, request: &Request) -> bool {
+        self.persistence.is_dirty(key, request) || self.request_editor.variant_order_changed(key)
     }
 
     pub(super) fn request_close_tab(
@@ -465,8 +467,9 @@ impl ProbeApp {
                 continue;
             };
             if let Some(request) = loaded.request_mut(*key) {
-                *request = saved;
+                *request = saved.clone();
             }
+            self.request_editor.discard_request_edits(*key, &saved);
             self.execution.remove(*key);
             self.websocket.remove(*key);
             self.response_viewer.remove(*key);
@@ -486,12 +489,7 @@ impl ProbeApp {
                 self.open_save_detached_request_dialog(key, window, cx);
                 return;
             }
-            let dirty = self
-                .loaded_workspace
-                .as_ref()
-                .and_then(|loaded| loaded.workspace().request(key))
-                .is_some_and(|request| self.persistence.is_dirty(key, request));
-            if dirty {
+            if self.request_is_dirty(key) {
                 self.persistence.enqueue([key]);
                 self.pump_workspace_writes(window, cx);
             }
@@ -561,6 +559,7 @@ impl ProbeApp {
                 return;
             }
         };
+        let saved_variant_ids = self.request_editor.snapshot_variant_save(key, &draft);
         self.loading = true;
         self.structure_task = Some(cx.spawn_in(window, async move |view, window| {
             let result = window
@@ -573,11 +572,6 @@ impl ProbeApp {
                 view.loading = false;
                 match result {
                     Ok((result, workspace)) => {
-                        let current_draft = view
-                            .loaded_workspace
-                            .as_ref()
-                            .and_then(|loaded| loaded.workspace().request(key))
-                            .cloned();
                         let active_before = view.shell.active_tab();
                         view.detached_requests.remove(&key);
                         let remaps = view.apply_structure_result(
@@ -587,26 +581,8 @@ impl ProbeApp {
                             window,
                             cx,
                         );
-                        if let Some(selector) = result.selector.as_deref()
-                            && let Some(new_key) = view
-                                .loaded_workspace
-                                .as_ref()
-                                .and_then(|loaded| loaded.request_key(selector))
-                            && let Some(loaded) = view.loaded_workspace.as_mut()
-                            && let Some(request) = loaded.request_mut(new_key)
-                        {
-                            let mut saved = draft;
-                            saved.metadata = request.metadata.clone();
-                            match current_draft {
-                                Some(current) => {
-                                    *request = current;
-                                    request.metadata = saved.metadata.clone();
-                                    if *request != saved {
-                                        view.persistence.edited(new_key);
-                                    }
-                                }
-                                None => *request = saved,
-                            }
+                        if let Some(new_key) = remaps.get(&key).copied() {
+                            view.request_editor.acknowledge_saved_variants(new_key, &saved_variant_ids);
                         }
                         if let Some(active_key) =
                             active_before.and_then(|key| remaps.get(&key).copied())
@@ -676,7 +652,7 @@ impl ProbeApp {
             self.persistence.fail(key);
             return ControlFlow::Break(());
         };
-        let (_revision, snapshot, update) = match self.persistence.begin(key, request) {
+        let (_revision, snapshot, mut update) = match self.persistence.begin(key, request) {
             Ok(save) => save,
             Err(error) => {
                 self.persistence.fail(key);
@@ -689,6 +665,23 @@ impl ProbeApp {
                 return ControlFlow::Break(());
             }
         };
+        if self.request_editor.variant_order_changed(key) {
+            if let Some(body @ probe_core::RequestBody::Variants(_)) = snapshot.http_body() {
+                update.body = probe_core::FieldPatch::Set(body.clone());
+            } else if let Some(body @ probe_core::GraphqlBody::Variants(_)) = snapshot.graphql() {
+                update.graphql_body = probe_core::FieldPatch::Set(body.clone());
+                update.graphql = None;
+            }
+        }
+        let (http_origins, graphql_origins) =
+            self.request_editor.variant_origins_for_update(key, &update);
+        if http_origins.is_some() {
+            update.body_variant_origins = http_origins;
+        }
+        if graphql_origins.is_some() {
+            update.graphql_variant_origins = graphql_origins;
+        }
+        let saved_variant_ids = self.request_editor.snapshot_variant_save(key, request);
         let prepared = match loaded.prepare_request_save(&selector, update) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -717,6 +710,8 @@ impl ProbeApp {
                 });
                 match result {
                     Ok(()) => {
+                        view.request_editor
+                            .acknowledge_saved_variants(key, &saved_variant_ids);
                         view.persistence.complete(key, snapshot);
                         view.show_toast(ToastIntent::Success, "Request saved.", cx);
                         view.pump_workspace_writes(window, cx);

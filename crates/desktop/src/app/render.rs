@@ -304,6 +304,12 @@ impl Render for ProbeApp {
             .on_action(cx.listener(|view, _: &CancelSaveFolderDialog, window, cx| {
                 view.close_save_folder_dialog(window, cx);
             }))
+            .on_action(cx.listener(|view, _: &SubmitVariantDialog, window, cx| {
+                view.submit_variant_dialog(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CancelVariantDialog, window, cx| {
+                view.close_variant_dialog(window, cx);
+            }))
             .on_action(
                 cx.listener(|view, _: &SubmitCreateEnvironmentDialog, window, cx| {
                     view.submit_create_environment_dialog(window, cx);
@@ -462,6 +468,7 @@ impl Render for ProbeApp {
             .child(self.render_environment_manager_context_menu(theme, window, cx))
             .child(self.render_certificate_dialog(theme, window, cx))
             .child(self.render_create_environment_dialog(theme, window, cx))
+            .child(self.render_variant_dialog(theme, window, cx))
             .child(self.render_application_dialog(theme, window, cx))
             .child(self.render_tab_tooltip(theme))
             .child(self.render_tab_context_menu(theme, window, cx))

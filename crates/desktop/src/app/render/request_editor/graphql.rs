@@ -8,11 +8,27 @@ impl ProbeApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let operation = request.selected_graphql().ok().flatten();
+        let operation = match request.selected_graphql() {
+            Ok(operation) => operation,
+            Err(_) => {
+                return variants::render_variant_invalid_selection_banner(
+                    theme,
+                    request
+                        .graphql_variant_selection()
+                        .unwrap_or(probe_core::VariantSelectionState::NoneSelected),
+                )
+                .into_any_element();
+            }
+        };
         let query = operation
             .and_then(|op| op.query.as_ref())
             .map(String::as_str)
             .unwrap_or("");
+        let variant_id = self.request_editor.active_variant_id(key);
+        let id = match variant_id {
+            Some(vid) => ElementId::from(format!("graphql-query-{}-v{vid}", key.slot())),
+            None => ("graphql-query", key.slot()).into(),
+        };
         let view = cx.weak_entity();
 
         div()
@@ -27,8 +43,9 @@ impl ProbeApp {
                     .min_h(px(0.0))
                     .child(components::body_text_input(
                         theme,
-                        self.request_editor.editor(key, "graphql-query"),
-                        ("graphql-query", key.slot()),
+                        self.request_editor
+                            .body_editor(key, variant_id, "graphql-query"),
+                        id,
                         query.to_owned(),
                         components::BodySyntax::Plain,
                         self.variable_context(cx),
@@ -56,11 +73,27 @@ impl ProbeApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let operation = request.selected_graphql().ok().flatten();
+        let operation = match request.selected_graphql() {
+            Ok(operation) => operation,
+            Err(_) => {
+                return variants::render_variant_invalid_selection_banner(
+                    theme,
+                    request
+                        .graphql_variant_selection()
+                        .unwrap_or(probe_core::VariantSelectionState::NoneSelected),
+                )
+                .into_any_element();
+            }
+        };
         let variables = operation
             .and_then(|op| op.variables.as_ref())
             .map(|vars| serde_json::to_string_pretty(vars).unwrap_or_default())
             .unwrap_or_default();
+        let variant_id = self.request_editor.active_variant_id(key);
+        let id = match variant_id {
+            Some(vid) => ElementId::from(format!("graphql-variables-{}-v{vid}", key.slot())),
+            None => ("graphql-variables", key.slot()).into(),
+        };
         let view = cx.weak_entity();
 
         div()
@@ -75,8 +108,9 @@ impl ProbeApp {
                     .min_h(px(0.0))
                     .child(components::body_text_input(
                         theme,
-                        self.request_editor.editor(key, "graphql-variables"),
-                        ("graphql-variables", key.slot()),
+                        self.request_editor
+                            .body_editor(key, variant_id, "graphql-variables"),
+                        id,
                         variables,
                         components::BodySyntax::Json,
                         self.variable_context(cx),
@@ -107,11 +141,27 @@ impl ProbeApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let operation = request.selected_graphql().ok().flatten();
+        let operation = match request.selected_graphql() {
+            Ok(operation) => operation,
+            Err(_) => {
+                return variants::render_variant_invalid_selection_banner(
+                    theme,
+                    request
+                        .graphql_variant_selection()
+                        .unwrap_or(probe_core::VariantSelectionState::NoneSelected),
+                )
+                .into_any_element();
+            }
+        };
         let operation_name = operation
             .and_then(|op| op.operation_name.as_ref())
             .map(String::as_str)
             .unwrap_or("");
+        let variant_id = self.request_editor.active_variant_id(key);
+        let id = match variant_id {
+            Some(vid) => ElementId::from(format!("graphql-operation-name-{}-v{vid}", key.slot())),
+            None => ("graphql-operation-name", key.slot()).into(),
+        };
         let view = cx.weak_entity();
 
         div()
@@ -127,7 +177,7 @@ impl ProbeApp {
             )
             .child(components::variable_text_input(
                 theme,
-                ("graphql-operation-name", key.slot()),
+                id,
                 operation_name.to_owned(),
                 "MyQuery",
                 self.variable_context(cx),
@@ -160,11 +210,27 @@ impl ProbeApp {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let operation = request.selected_graphql().ok().flatten();
+        let operation = match request.selected_graphql() {
+            Ok(operation) => operation,
+            Err(_) => {
+                return variants::render_variant_invalid_selection_banner(
+                    theme,
+                    request
+                        .graphql_variant_selection()
+                        .unwrap_or(probe_core::VariantSelectionState::NoneSelected),
+                )
+                .into_any_element();
+            }
+        };
         let extensions = operation
             .and_then(|op| op.extensions.as_ref())
             .map(|ext| serde_json::to_string_pretty(ext).unwrap_or_default())
             .unwrap_or_default();
+        let variant_id = self.request_editor.active_variant_id(key);
+        let id = match variant_id {
+            Some(vid) => ElementId::from(format!("graphql-extensions-{}-v{vid}", key.slot())),
+            None => ("graphql-extensions", key.slot()).into(),
+        };
         let view = cx.weak_entity();
 
         div()
@@ -179,8 +245,9 @@ impl ProbeApp {
                     .min_h(px(0.0))
                     .child(components::body_text_input(
                         theme,
-                        self.request_editor.editor(key, "graphql-extensions"),
-                        ("graphql-extensions", key.slot()),
+                        self.request_editor
+                            .body_editor(key, variant_id, "graphql-extensions"),
+                        id,
                         extensions,
                         components::BodySyntax::Json,
                         self.variable_context(cx),

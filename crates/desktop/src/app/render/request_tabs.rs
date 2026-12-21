@@ -67,7 +67,7 @@ impl ProbeApp {
                         format!("request-tab-{request_index}"),
                         label,
                         self.shell.active_tab() == Some(key),
-                        detached || self.persistence.is_dirty(key, request),
+                        detached || self.request_draft_is_dirty(key, request),
                     )
                 }
                 crate::shell::OpenTab::Overview(overview) => {

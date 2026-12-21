@@ -302,13 +302,46 @@ const fn hex(byte: u8) -> Option<u8> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct VariantTrack {
+    id: u64,
+    origin: Option<usize>,
+    source_id: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) enum VariantSaveSnapshot {
+    Variants(Vec<VariantTrack>),
+    Single(u64),
+    None,
+}
+
+fn is_variant_scoped_slot(slot: &str) -> bool {
+    matches!(
+        slot,
+        "body-json"
+            | "body-text"
+            | "body-xml"
+            | "body-sparql"
+            | "graphql-query"
+            | "graphql-variables"
+            | "graphql-extensions"
+    )
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RequestEditorState {
     sections: HashMap<RequestKey, EditorSection>,
     editors: RefCell<BTreeMap<(RequestKey, &'static str), crate::components::RetainedEditorState>>,
+    variant_editors:
+        RefCell<BTreeMap<(RequestKey, u64, &'static str), crate::components::RetainedEditorState>>,
     scrolls: RefCell<BTreeMap<(RequestKey, EditorSection), gpui_kit::ScrollHandle>>,
     assertion_focus: Cell<Option<(RequestKey, usize)>>,
-    body_drafts: BTreeMap<(RequestKey, BodyEditorKind), RequestBody>,
+    body_drafts: BTreeMap<(RequestKey, Option<u64>, BodyEditorKind), RequestBody>,
+    next_variant_id: u64,
+    variant_tracks: HashMap<RequestKey, Vec<VariantTrack>>,
+    active_variant_ids: HashMap<RequestKey, u64>,
+    collapsed_origins: HashMap<RequestKey, VariantTrack>,
 }
 
 impl RequestEditorState {
@@ -317,6 +350,11 @@ impl RequestEditorState {
         key: RequestKey,
         slot: &'static str,
     ) -> crate::components::RetainedEditorState {
+        if is_variant_scoped_slot(slot)
+            && let Some(&variant_id) = self.active_variant_ids.get(&key)
+        {
+            return self.body_editor(key, Some(variant_id), slot);
+        }
         self.editors
             .borrow_mut()
             .entry((key, slot))
@@ -324,8 +362,684 @@ impl RequestEditorState {
             .clone()
     }
 
+    pub(crate) fn body_editor(
+        &self,
+        key: RequestKey,
+        variant_id: Option<u64>,
+        slot: &'static str,
+    ) -> crate::components::RetainedEditorState {
+        match variant_id {
+            Some(id) => self
+                .variant_editors
+                .borrow_mut()
+                .entry((key, id, slot))
+                .or_default()
+                .clone(),
+            None => self
+                .editors
+                .borrow_mut()
+                .entry((key, slot))
+                .or_default()
+                .clone(),
+        }
+    }
+
+    fn alloc_variant_id(&mut self) -> u64 {
+        let id = self.next_variant_id;
+        self.next_variant_id = self.next_variant_id.wrapping_add(1);
+        id
+    }
+
+    pub(crate) fn active_variant_id(&self, key: RequestKey) -> Option<u64> {
+        self.active_variant_ids.get(&key).copied()
+    }
+
+    pub(crate) fn sync_variant_tracks(&mut self, key: RequestKey, request: &Request) {
+        let variant_info = match &request.kind {
+            RequestKind::Http {
+                body: Some(RequestBody::Variants(variants)),
+            } => Some((
+                variants.len(),
+                probe_core::variant_selection_state(variants.iter().map(|v| v.selected))
+                    .selected_index(),
+            )),
+            RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Variants(variants)),
+            } => Some((
+                variants.len(),
+                probe_core::variant_selection_state(variants.iter().map(|v| v.selected))
+                    .selected_index(),
+            )),
+            _ => None,
+        };
+        let Some((len, selected_index)) = variant_info else {
+            self.variant_tracks.remove(&key);
+            self.active_variant_ids.remove(&key);
+            return;
+        };
+        let needs_rebuild = self
+            .variant_tracks
+            .get(&key)
+            .is_none_or(|tracks| tracks.len() != len);
+        if needs_rebuild {
+            let tracks = (0..len)
+                .map(|index| VariantTrack {
+                    id: self.alloc_variant_id(),
+                    origin: Some(index),
+                    source_id: None,
+                })
+                .collect();
+            self.variant_tracks.insert(key, tracks);
+        }
+        if let Some(selected) = selected_index
+            && let Some(track) = self
+                .variant_tracks
+                .get(&key)
+                .and_then(|tracks| tracks.get(selected))
+        {
+            self.active_variant_ids.insert(key, track.id);
+        } else {
+            self.active_variant_ids.remove(&key);
+        }
+    }
+
+    pub(crate) fn variant_order_changed(&self, key: RequestKey) -> bool {
+        self.variant_tracks.get(&key).is_some_and(|tracks| {
+            tracks
+                .iter()
+                .enumerate()
+                .any(|(index, track)| track.origin != Some(index))
+        })
+    }
+
+    pub(crate) fn variant_origins_for_update(
+        &self,
+        key: RequestKey,
+        update: &probe_core::RequestUpdate,
+    ) -> (
+        Option<probe_core::VariantOrigins>,
+        Option<probe_core::VariantOrigins>,
+    ) {
+        let http = match &update.body {
+            probe_core::FieldPatch::Set(RequestBody::Variants(_)) => self
+                .variant_tracks
+                .get(&key)
+                .map(|tracks| {
+                    probe_core::VariantOrigins::FromVariants(
+                        tracks.iter().map(|track| track.origin).collect(),
+                    )
+                })
+                .or_else(|| update.body_variant_origins.clone()),
+            probe_core::FieldPatch::Set(RequestBody::Single(_)) => self
+                .collapsed_origins
+                .get(&key)
+                .map(|track| probe_core::VariantOrigins::CollapsedFrom(track.origin))
+                .or_else(|| update.body_variant_origins.clone()),
+            _ => None,
+        };
+        let graphql = match &update.graphql_body {
+            probe_core::FieldPatch::Set(probe_core::GraphqlBody::Variants(_)) => self
+                .variant_tracks
+                .get(&key)
+                .map(|tracks| {
+                    probe_core::VariantOrigins::FromVariants(
+                        tracks.iter().map(|track| track.origin).collect(),
+                    )
+                })
+                .or_else(|| update.graphql_variant_origins.clone()),
+            probe_core::FieldPatch::Set(probe_core::GraphqlBody::Single(_)) => self
+                .collapsed_origins
+                .get(&key)
+                .map(|track| probe_core::VariantOrigins::CollapsedFrom(track.origin))
+                .or_else(|| update.graphql_variant_origins.clone()),
+            _ => None,
+        };
+        (http, graphql)
+    }
+
+    pub(crate) fn snapshot_variant_save(
+        &mut self,
+        key: RequestKey,
+        request: &Request,
+    ) -> VariantSaveSnapshot {
+        if let Some(tracks) = self.variant_tracks.get_mut(&key) {
+            let saved = tracks.clone();
+            for track in tracks {
+                track.source_id = None;
+            }
+            return VariantSaveSnapshot::Variants(saved);
+        }
+        let single = matches!(
+            &request.kind,
+            RequestKind::Http {
+                body: Some(RequestBody::Single(_))
+            } | RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Single(_))
+            }
+        );
+        if single {
+            let track = if let Some(track) = self.collapsed_origins.get(&key) {
+                *track
+            } else {
+                let track = VariantTrack {
+                    id: self.alloc_variant_id(),
+                    origin: Some(0),
+                    source_id: None,
+                };
+                self.collapsed_origins.insert(key, track);
+                track
+            };
+            if let Some(current) = self.collapsed_origins.get_mut(&key) {
+                current.source_id = None;
+            }
+            VariantSaveSnapshot::Single(track.id)
+        } else {
+            VariantSaveSnapshot::None
+        }
+    }
+
+    pub(crate) fn acknowledge_saved_variants(
+        &mut self,
+        key: RequestKey,
+        snapshot: &VariantSaveSnapshot,
+    ) {
+        let rebase = |track: &mut VariantTrack| {
+            track.origin = match snapshot {
+                VariantSaveSnapshot::Variants(saved) => saved
+                    .iter()
+                    .position(|old| old.id == track.id)
+                    .or_else(|| {
+                        track
+                            .source_id
+                            .and_then(|id| saved.iter().position(|old| old.id == id))
+                    })
+                    .or_else(|| {
+                        track.origin.and_then(|origin| {
+                            saved.iter().position(|old| old.origin == Some(origin))
+                        })
+                    }),
+                VariantSaveSnapshot::Single(id) => {
+                    (track.id == *id || track.source_id == Some(*id)).then_some(0)
+                }
+                VariantSaveSnapshot::None => None,
+            };
+            track.source_id = None;
+        };
+        if let Some(track) = self.collapsed_origins.get_mut(&key) {
+            rebase(track);
+        }
+        if let Some(tracks) = self.variant_tracks.get_mut(&key) {
+            for track in tracks {
+                rebase(track);
+            }
+        }
+    }
+
+    pub(crate) fn create_body_variant(
+        &mut self,
+        key: RequestKey,
+        request: &mut Request,
+        title: &str,
+    ) -> Result<(), probe_core::RequestProtocolError> {
+        let (inserted, promoted) = match &mut request.kind {
+            RequestKind::Http { body } => match body.clone() {
+                None => {
+                    let (variants, inserted, promoted) =
+                        probe_core::promote_to_variants::<probe_core::BodyVariant>(
+                            None,
+                            "",
+                            title,
+                            probe_core::default_http_variant_body(None),
+                            None,
+                            true,
+                        )?;
+                    *body = Some(RequestBody::Variants(variants));
+                    (inserted, promoted)
+                }
+                Some(RequestBody::Single(single)) => {
+                    let preserved = probe_core::http_body_type_label(&single);
+                    let new_body = probe_core::default_http_variant_body(Some(&single));
+                    let (variants, inserted, promoted) =
+                        probe_core::promote_to_variants::<probe_core::BodyVariant>(
+                            Some(single),
+                            preserved,
+                            title,
+                            new_body,
+                            None,
+                            true,
+                        )?;
+                    *body = Some(RequestBody::Variants(variants));
+                    (inserted, promoted)
+                }
+                Some(RequestBody::Variants(mut variants)) => {
+                    let new_body = if variants.is_empty() {
+                        probe_core::default_http_variant_body(None)
+                    } else {
+                        let selected_index = probe_core::selected_variant_index_for(
+                            "request body variants",
+                            variants.iter().map(|variant| variant.selected),
+                        )?;
+                        probe_core::default_http_variant_body(Some(&variants[selected_index].body))
+                    };
+                    let inserted = probe_core::add_variant_to_list(
+                        &mut variants,
+                        title,
+                        new_body,
+                        None,
+                        true,
+                    )?;
+                    *body = Some(RequestBody::Variants(variants));
+                    (inserted, false)
+                }
+            },
+            RequestKind::Graphql { body } => match body.clone() {
+                None => {
+                    let (variants, inserted, promoted) =
+                        probe_core::promote_to_variants::<probe_core::GraphqlBodyVariant>(
+                            None,
+                            "",
+                            title,
+                            probe_core::GraphqlOperation::default(),
+                            None,
+                            true,
+                        )?;
+                    *body = Some(probe_core::GraphqlBody::Variants(variants));
+                    (inserted, promoted)
+                }
+                Some(probe_core::GraphqlBody::Single(single)) => {
+                    let (variants, inserted, promoted) =
+                        probe_core::promote_to_variants::<probe_core::GraphqlBodyVariant>(
+                            Some(single),
+                            "Default",
+                            title,
+                            probe_core::GraphqlOperation::default(),
+                            None,
+                            true,
+                        )?;
+                    *body = Some(probe_core::GraphqlBody::Variants(variants));
+                    (inserted, promoted)
+                }
+                Some(probe_core::GraphqlBody::Variants(mut variants)) => {
+                    if !variants.is_empty() {
+                        probe_core::selected_variant_index_for(
+                            "GraphQL body variants",
+                            variants.iter().map(|variant| variant.selected),
+                        )?;
+                    }
+                    let inserted = probe_core::add_variant_to_list(
+                        &mut variants,
+                        title,
+                        probe_core::GraphqlOperation::default(),
+                        None,
+                        true,
+                    )?;
+                    *body = Some(probe_core::GraphqlBody::Variants(variants));
+                    (inserted, false)
+                }
+            },
+            RequestKind::WebSocket { .. } => {
+                return Err(probe_core::RequestProtocolError::UnsupportedField {
+                    protocol: probe_core::RequestProtocol::WebSocket,
+                    field: "body variants",
+                });
+            }
+        };
+        let new_id = self.alloc_variant_id();
+        if promoted {
+            let collapsed = self.collapsed_origins.remove(&key);
+            let promoted_id = collapsed
+                .map(|track| track.id)
+                .unwrap_or_else(|| self.alloc_variant_id());
+            // Move single-body retained editors and drafts to the preserved variant
+            // so undo history and unsaved drafts remain intact across promotion.
+            for slot in [
+                "body-json",
+                "body-text",
+                "body-xml",
+                "body-sparql",
+                "graphql-query",
+                "graphql-variables",
+                "graphql-extensions",
+            ] {
+                if let Some(editor) = self.editors.get_mut().remove(&(key, slot)) {
+                    self.variant_editors
+                        .get_mut()
+                        .insert((key, promoted_id, slot), editor);
+                }
+            }
+            let single_drafts: Vec<_> = self
+                .body_drafts
+                .iter()
+                .filter_map(|((owner, vid, kind), body)| {
+                    (*owner == key && vid.is_none()).then_some((*kind, body.clone()))
+                })
+                .collect();
+            for (kind, body) in single_drafts {
+                self.body_drafts.remove(&(key, None, kind));
+                self.body_drafts
+                    .insert((key, Some(promoted_id), kind), body);
+            }
+            let mut tracks = vec![VariantTrack {
+                id: promoted_id,
+                origin: collapsed.map_or(Some(0), |track| track.origin),
+                source_id: collapsed.and_then(|track| track.source_id),
+            }];
+            tracks.insert(
+                inserted,
+                VariantTrack {
+                    id: new_id,
+                    origin: None,
+                    source_id: None,
+                },
+            );
+            self.collapsed_origins.remove(&key);
+            self.variant_tracks.insert(key, tracks);
+        } else {
+            self.collapsed_origins.remove(&key);
+            let tracks = self.variant_tracks.entry(key).or_default();
+            tracks.insert(
+                inserted.min(tracks.len()),
+                VariantTrack {
+                    id: new_id,
+                    origin: None,
+                    source_id: None,
+                },
+            );
+        }
+        self.active_variant_ids.insert(key, new_id);
+        Ok(())
+    }
+
+    pub(crate) fn select_body_variant(
+        &mut self,
+        key: RequestKey,
+        request: &mut Request,
+        index: usize,
+    ) -> Result<(), probe_core::RequestProtocolError> {
+        self.sync_variant_tracks(key, request);
+        match &mut request.kind {
+            RequestKind::Http {
+                body: Some(RequestBody::Variants(variants)),
+            } => probe_core::select_variant_entry(variants, index)?,
+            RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Variants(variants)),
+            } => probe_core::select_variant_entry(variants, index)?,
+            _ => {
+                return Err(probe_core::RequestProtocolError::InvalidBodySelection(
+                    "request does not have body variants".to_owned(),
+                ));
+            }
+        }
+        if let Some(track) = self
+            .variant_tracks
+            .get(&key)
+            .and_then(|tracks| tracks.get(index))
+        {
+            self.active_variant_ids.insert(key, track.id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rename_body_variant(
+        &mut self,
+        key: RequestKey,
+        request: &mut Request,
+        index: usize,
+        title: &str,
+    ) -> Result<(), probe_core::RequestProtocolError> {
+        self.sync_variant_tracks(key, request);
+        match &mut request.kind {
+            RequestKind::Http {
+                body: Some(RequestBody::Variants(variants)),
+            } => probe_core::rename_variant_entry(variants, index, title),
+            RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Variants(variants)),
+            } => probe_core::rename_variant_entry(variants, index, title),
+            _ => Err(probe_core::RequestProtocolError::InvalidBodySelection(
+                "request does not have body variants".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) fn duplicate_body_variant(
+        &mut self,
+        key: RequestKey,
+        request: &mut Request,
+        index: usize,
+    ) -> Result<usize, probe_core::RequestProtocolError> {
+        self.sync_variant_tracks(key, request);
+        let inserted = match &mut request.kind {
+            RequestKind::Http {
+                body: Some(RequestBody::Variants(variants)),
+            } => probe_core::duplicate_variant_entry(variants, index, None, true)?,
+            RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Variants(variants)),
+            } => probe_core::duplicate_variant_entry(variants, index, None, true)?,
+            _ => {
+                return Err(probe_core::RequestProtocolError::InvalidBodySelection(
+                    "request does not have body variants".to_owned(),
+                ));
+            }
+        };
+        let new_id = self.alloc_variant_id();
+        let source = self
+            .variant_tracks
+            .get(&key)
+            .and_then(|tracks| tracks.get(index))
+            .copied();
+        let origin = source.and_then(|track| track.origin);
+        let source_id = source.map(|track| track.source_id.unwrap_or(track.id));
+        self.variant_tracks.entry(key).or_default().insert(
+            inserted,
+            VariantTrack {
+                id: new_id,
+                origin,
+                source_id,
+            },
+        );
+        self.active_variant_ids.insert(key, new_id);
+        Ok(inserted)
+    }
+
+    pub(crate) fn reorder_body_variant(
+        &mut self,
+        key: RequestKey,
+        request: &mut Request,
+        from: usize,
+        to: usize,
+    ) -> Result<(), probe_core::RequestProtocolError> {
+        self.sync_variant_tracks(key, request);
+        match &mut request.kind {
+            RequestKind::Http {
+                body: Some(RequestBody::Variants(variants)),
+            } => probe_core::reorder_variant_entry(variants, from, to)?,
+            RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Variants(variants)),
+            } => probe_core::reorder_variant_entry(variants, from, to)?,
+            _ => {
+                return Err(probe_core::RequestProtocolError::InvalidBodySelection(
+                    "request does not have body variants".to_owned(),
+                ));
+            }
+        }
+        if let Some(tracks) = self.variant_tracks.get_mut(&key)
+            && from < tracks.len()
+            && to < tracks.len()
+            && from != to
+        {
+            let moved = tracks.remove(from);
+            tracks.insert(to, moved);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn delete_body_variant(
+        &mut self,
+        key: RequestKey,
+        request: &mut Request,
+        index: usize,
+    ) -> Result<(), probe_core::RequestProtocolError> {
+        self.sync_variant_tracks(key, request);
+        let next_selected = match &mut request.kind {
+            RequestKind::Http {
+                body: Some(RequestBody::Variants(variants)),
+            } => {
+                probe_core::delete_variant_entry(variants, index)?;
+                probe_core::variant_selection_state(variants.iter().map(|v| v.selected))
+                    .selected_index()
+            }
+            RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Variants(variants)),
+            } => {
+                probe_core::delete_variant_entry(variants, index)?;
+                probe_core::variant_selection_state(variants.iter().map(|v| v.selected))
+                    .selected_index()
+            }
+            _ => {
+                return Err(probe_core::RequestProtocolError::InvalidBodySelection(
+                    "request does not have body variants".to_owned(),
+                ));
+            }
+        };
+        let removed_id = self
+            .variant_tracks
+            .get_mut(&key)
+            .and_then(|tracks| (index < tracks.len()).then(|| tracks.remove(index).id));
+        if let Some(removed_id) = removed_id {
+            self.variant_editors
+                .get_mut()
+                .retain(|(owner, vid, _), _| !(*owner == key && *vid == removed_id));
+            self.body_drafts
+                .retain(|(owner, vid, _), _| !(*owner == key && *vid == Some(removed_id)));
+        }
+        if let Some(selected) = next_selected
+            && let Some(track) = self
+                .variant_tracks
+                .get(&key)
+                .and_then(|tracks| tracks.get(selected))
+        {
+            self.active_variant_ids.insert(key, track.id);
+        } else {
+            self.active_variant_ids.remove(&key);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn collapse_body_variants(
+        &mut self,
+        key: RequestKey,
+        request: &mut Request,
+    ) -> Result<(), probe_core::RequestProtocolError> {
+        self.sync_variant_tracks(key, request);
+        let selected_index = match &mut request.kind {
+            RequestKind::Http { body } => {
+                let Some(RequestBody::Variants(variants)) = body.clone() else {
+                    return Err(probe_core::RequestProtocolError::InvalidBodySelection(
+                        "request does not have body variants".to_owned(),
+                    ));
+                };
+                match probe_core::selected_variant_index_for(
+                    "request body variants",
+                    variants.iter().map(|variant| variant.selected),
+                ) {
+                    Ok(selected_index) => {
+                        let chosen = variants[selected_index].body.clone();
+                        *body = Some(RequestBody::Single(chosen));
+                        selected_index
+                    }
+                    Err(error) => {
+                        *body = Some(RequestBody::Variants(variants));
+                        return Err(error);
+                    }
+                }
+            }
+            RequestKind::Graphql { body } => {
+                let Some(probe_core::GraphqlBody::Variants(variants)) = body.clone() else {
+                    return Err(probe_core::RequestProtocolError::InvalidBodySelection(
+                        "request does not have body variants".to_owned(),
+                    ));
+                };
+                match probe_core::selected_variant_index_for(
+                    "GraphQL body variants",
+                    variants.iter().map(|variant| variant.selected),
+                ) {
+                    Ok(selected_index) => {
+                        let chosen = variants[selected_index].body.clone();
+                        *body = Some(probe_core::GraphqlBody::Single(chosen));
+                        selected_index
+                    }
+                    Err(error) => {
+                        *body = Some(probe_core::GraphqlBody::Variants(variants));
+                        return Err(error);
+                    }
+                }
+            }
+            RequestKind::WebSocket { .. } => {
+                return Err(probe_core::RequestProtocolError::UnsupportedField {
+                    protocol: probe_core::RequestProtocol::WebSocket,
+                    field: "body variants",
+                });
+            }
+        };
+        let tracks = self.variant_tracks.remove(&key).unwrap_or_default();
+        let kept_track = tracks.get(selected_index).copied();
+        self.active_variant_ids.remove(&key);
+        if let Some(track) = kept_track {
+            self.collapsed_origins.insert(key, track);
+            for slot in [
+                "body-json",
+                "body-text",
+                "body-xml",
+                "body-sparql",
+                "graphql-query",
+                "graphql-variables",
+                "graphql-extensions",
+            ] {
+                if let Some(editor) = self
+                    .variant_editors
+                    .get_mut()
+                    .remove(&(key, track.id, slot))
+                {
+                    self.editors.get_mut().insert((key, slot), editor);
+                }
+            }
+        }
+        self.variant_editors
+            .get_mut()
+            .retain(|(owner, _, _), _| *owner != key);
+        if let Some(track) = kept_track {
+            let drafts: Vec<_> = self
+                .body_drafts
+                .iter()
+                .filter_map(|(&(owner, vid, kind), body)| {
+                    (owner == key && vid == Some(track.id)).then_some((kind, body.clone()))
+                })
+                .collect();
+            self.body_drafts
+                .retain(|(owner, vid, _), _| *owner != key || vid.is_some());
+            for (kind, body) in drafts {
+                self.body_drafts.insert((key, None, kind), body);
+            }
+        }
+        self.body_drafts
+            .retain(|(owner, vid, _), _| !(*owner == key && vid.is_some()));
+        Ok(())
+    }
+
     pub(crate) fn invalidate_editors(&mut self, key: RequestKey) {
         self.editors.get_mut().retain(|(owner, _), _| *owner != key);
+        self.variant_editors
+            .get_mut()
+            .retain(|(owner, _, _), _| *owner != key);
+    }
+
+    pub(crate) fn discard_request_edits(&mut self, key: RequestKey, saved: &Request) {
+        self.invalidate_editors(key);
+        self.body_drafts.retain(|(owner, _, _), _| *owner != key);
+        self.variant_tracks.remove(&key);
+        self.active_variant_ids.remove(&key);
+        self.collapsed_origins.remove(&key);
+        self.sync_variant_tracks(key, saved);
     }
 
     pub(crate) fn invalidate_changed_editors(
@@ -334,17 +1048,26 @@ impl RequestEditorState {
         previous: &Request,
         current: &Request,
     ) {
-        if (previous.kind.is_graphql() || current.kind.is_graphql())
-            && previous.kind != current.kind
-        {
-            for slot in ["graphql-query", "graphql-variables", "graphql-extensions"] {
+        if previous.kind != current.kind {
+            for slot in [
+                "body-json",
+                "body-text",
+                "body-xml",
+                "body-sparql",
+                "graphql-query",
+                "graphql-variables",
+                "graphql-extensions",
+                "websocket-message",
+            ] {
                 self.editors.get_mut().remove(&(key, slot));
             }
-        }
-        if (previous.kind.is_websocket() || current.kind.is_websocket())
-            && previous.kind != current.kind
-        {
-            self.editors.get_mut().remove(&(key, "websocket-message"));
+            self.body_drafts.retain(|(owner, _, _), _| *owner != key);
+            self.variant_tracks.remove(&key);
+            self.active_variant_ids.remove(&key);
+            self.collapsed_origins.remove(&key);
+            self.variant_editors
+                .get_mut()
+                .retain(|(owner, _, _), _| *owner != key);
         }
     }
 
@@ -358,10 +1081,14 @@ impl RequestEditorState {
 
     pub(crate) fn clear(&mut self) {
         self.editors.get_mut().clear();
+        self.variant_editors.get_mut().clear();
         self.scrolls.get_mut().clear();
         self.sections.clear();
         self.assertion_focus.set(None);
         self.body_drafts.clear();
+        self.variant_tracks.clear();
+        self.active_variant_ids.clear();
+        self.collapsed_origins.clear();
     }
 
     pub(crate) fn focus_assertion(&mut self, key: RequestKey, index: usize) {
@@ -423,6 +1150,12 @@ impl RequestEditorState {
             .into_iter()
             .filter_map(|((key, slot), editor)| keys.get(&key).map(|new| ((*new, slot), editor)))
             .collect();
+        *self.variant_editors.get_mut() = std::mem::take(self.variant_editors.get_mut())
+            .into_iter()
+            .filter_map(|((key, vid, slot), editor)| {
+                keys.get(&key).map(|new| ((*new, vid, slot), editor))
+            })
+            .collect();
         *self.scrolls.get_mut() = std::mem::take(self.scrolls.get_mut())
             .into_iter()
             .filter_map(|((key, section), scroll)| {
@@ -440,11 +1173,23 @@ impl RequestEditorState {
             .collect();
         self.body_drafts = std::mem::take(&mut self.body_drafts)
             .into_iter()
-            .filter_map(|((old_key, kind), body)| {
+            .filter_map(|((old_key, vid, kind), body)| {
                 keys.get(&old_key)
                     .copied()
-                    .map(|new_key| ((new_key, kind), body))
+                    .map(|new_key| ((new_key, vid, kind), body))
             })
+            .collect();
+        self.variant_tracks = std::mem::take(&mut self.variant_tracks)
+            .into_iter()
+            .filter_map(|(old_key, tracks)| keys.get(&old_key).map(|new_key| (*new_key, tracks)))
+            .collect();
+        self.active_variant_ids = std::mem::take(&mut self.active_variant_ids)
+            .into_iter()
+            .filter_map(|(old_key, id)| keys.get(&old_key).map(|new_key| (*new_key, id)))
+            .collect();
+        self.collapsed_origins = std::mem::take(&mut self.collapsed_origins)
+            .into_iter()
+            .filter_map(|(old_key, origin)| keys.get(&old_key).map(|new_key| (*new_key, origin)))
             .collect();
     }
 
@@ -454,28 +1199,57 @@ impl RequestEditorState {
         request: &mut Request,
         next_kind: BodyEditorKind,
     ) {
-        let RequestKind::Http { body } = &mut request.kind else {
+        self.sync_variant_tracks(key, request);
+        let variant_id = self.active_variant_id(key);
+        let is_variants = matches!(request.http_body(), Some(RequestBody::Variants(_)));
+        if is_variants && next_kind == BodyEditorKind::None {
+            return;
+        }
+        let Ok(current_slot) = request.selected_http_body_mut() else {
             return;
         };
-        let previous_body = body.take();
-        let previous_kind = previous_body.as_ref().and_then(BodyEditorKind::from_body);
+        let previous_body = current_slot.cloned();
+        let previous_kind = previous_body.as_ref().and_then(BodyEditorKind::from_value);
         if previous_kind == Some(next_kind) {
-            *body = previous_body;
             return;
         }
         if let (Some(previous_kind), Some(previous_body)) = (previous_kind, previous_body.as_ref())
         {
-            self.body_drafts
-                .insert((key, previous_kind), previous_body.clone());
+            self.body_drafts.insert(
+                (key, variant_id, previous_kind),
+                RequestBody::Single(previous_body.clone()),
+            );
         }
 
-        *body = match next_kind {
+        let next_body = match next_kind {
             BodyEditorKind::None => None,
             _ => self
                 .body_drafts
-                .remove(&(key, next_kind))
+                .remove(&(key, variant_id, next_kind))
+                .and_then(|body| match body {
+                    RequestBody::Single(body) => Some(body),
+                    RequestBody::Variants(_) => None,
+                })
                 .or_else(|| new_body_for_kind(next_kind, previous_body.as_ref())),
         };
+        if let RequestKind::Http { body } = &mut request.kind {
+            match body {
+                Some(RequestBody::Variants(variants)) => {
+                    if let (Some(next_body), Ok(index)) = (
+                        next_body,
+                        probe_core::selected_variant_index_for(
+                            "request body variants",
+                            variants.iter().map(|variant| variant.selected),
+                        ),
+                    ) {
+                        variants[index].body = next_body;
+                    }
+                }
+                slot => {
+                    *slot = next_body.map(RequestBody::Single);
+                }
+            }
+        }
     }
 }
 
@@ -492,31 +1266,27 @@ pub(crate) enum BodyEditorKind {
 }
 
 impl BodyEditorKind {
-    fn from_body(body: &RequestBody) -> Option<Self> {
-        match body {
-            RequestBody::Single(Body::Raw(raw)) => Some(match raw.kind {
+    fn from_value(body: &Body) -> Option<Self> {
+        Some(match body {
+            Body::Raw(raw) => match raw.kind {
                 RawBodyKind::Json => Self::Json,
                 RawBodyKind::Text => Self::Text,
                 RawBodyKind::Xml => Self::Xml,
                 RawBodyKind::Sparql => Self::Sparql,
-            }),
-            RequestBody::Single(Body::FormUrlEncoded(_)) => Some(Self::Form),
-            RequestBody::Single(Body::Multipart(_)) => Some(Self::Multipart),
-            RequestBody::Single(Body::File(_)) => Some(Self::File),
-            RequestBody::Variants(_) => None,
-        }
+            },
+            Body::FormUrlEncoded(_) => Self::Form,
+            Body::Multipart(_) => Self::Multipart,
+            Body::File(_) => Self::File,
+        })
     }
 }
 
-fn new_body_for_kind(
-    kind: BodyEditorKind,
-    previous_body: Option<&RequestBody>,
-) -> Option<RequestBody> {
+fn new_body_for_kind(kind: BodyEditorKind, previous_body: Option<&Body>) -> Option<Body> {
     let previous_raw_data = match previous_body {
-        Some(RequestBody::Single(Body::Raw(raw))) => raw.data.clone(),
+        Some(Body::Raw(raw)) => raw.data.clone(),
         _ => String::new(),
     };
-    let body = match kind {
+    Some(match kind {
         BodyEditorKind::None => return None,
         BodyEditorKind::Json => Body::Raw(RawBody {
             kind: RawBodyKind::Json,
@@ -537,33 +1307,14 @@ fn new_body_for_kind(
         BodyEditorKind::Form => Body::FormUrlEncoded(Vec::new()),
         BodyEditorKind::Multipart => Body::Multipart(Vec::new()),
         BodyEditorKind::File => Body::File(Vec::new()),
-    };
-    Some(RequestBody::Single(body))
+    })
 }
 
 pub(crate) fn body_kind(request: &Request) -> &'static str {
-    match request.http_body() {
-        None => "None",
-        Some(RequestBody::Single(Body::Raw(RawBody {
-            kind: RawBodyKind::Json,
-            ..
-        }))) => "JSON",
-        Some(RequestBody::Single(Body::Raw(RawBody {
-            kind: RawBodyKind::Text,
-            ..
-        }))) => "Text",
-        Some(RequestBody::Single(Body::Raw(RawBody {
-            kind: RawBodyKind::Xml,
-            ..
-        }))) => "XML",
-        Some(RequestBody::Single(Body::Raw(RawBody {
-            kind: RawBodyKind::Sparql,
-            ..
-        }))) => "SPARQL",
-        Some(RequestBody::Single(Body::FormUrlEncoded(_))) => "Form",
-        Some(RequestBody::Single(Body::Multipart(_))) => "Multipart",
-        Some(RequestBody::Single(Body::File(_))) => "File",
-        Some(RequestBody::Variants(_)) => "Variants",
+    match request.selected_http_body() {
+        Ok(None) => "None",
+        Ok(Some(body)) => probe_core::http_body_type_label(body),
+        Err(_) => "",
     }
 }
 
@@ -606,8 +1357,8 @@ pub(crate) fn set_websocket_message(
 }
 
 pub(crate) fn raw_body_mut(request: &mut Request) -> Option<&mut String> {
-    match request.http_body_mut() {
-        Some(RequestBody::Single(Body::Raw(raw))) => Some(&mut raw.data),
+    match request.selected_http_body_mut().ok().flatten() {
+        Some(Body::Raw(raw)) => Some(&mut raw.data),
         _ => None,
     }
 }
@@ -674,7 +1425,9 @@ pub(crate) fn auth_value(value: &AuthenticationValue) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use probe_core::{AuthenticationKind, Body, QueryParameter, RawBodyKind, Request, RequestBody};
+    use probe_core::{
+        AuthenticationKind, Body, QueryParameter, RawBodyKind, Request, RequestBody, RequestKind,
+    };
 
     use super::{
         BodyEditorKind, EditorSection, RequestEditorState, apply_url_bar_value, raw_body_mut,
@@ -900,6 +1653,25 @@ mod tests {
             panic!("expected restored form body");
         };
         assert_eq!(fields[0].value, "value");
+    }
+
+    #[test]
+    fn collapsing_variants_keeps_selected_body_kind_drafts() {
+        let key = request_key();
+        let mut editor = RequestEditorState::default();
+        let mut request = Request::default();
+        editor.switch_body_kind(key, &mut request, BodyEditorKind::Json);
+        raw_body_mut(&mut request)
+            .unwrap()
+            .push_str("selected draft");
+        editor
+            .create_body_variant(key, &mut request, "Other")
+            .unwrap();
+        editor.select_body_variant(key, &mut request, 0).unwrap();
+        editor.switch_body_kind(key, &mut request, BodyEditorKind::Form);
+        editor.collapse_body_variants(key, &mut request).unwrap();
+        editor.switch_body_kind(key, &mut request, BodyEditorKind::Json);
+        assert_eq!(raw_body_mut(&mut request).unwrap(), "selected draft");
     }
 
     #[test]
@@ -1243,6 +2015,285 @@ mod tests {
             assert_eq!(editor.section(key), EditorSection::Assertions);
             assert_eq!(editor.section(key).label(), "Assertions");
         }
+    }
+
+    #[test]
+    fn variant_state_preserves_unsaved_edits_drafts_and_origins_across_operations() {
+        let key = request_key();
+        let mut editor = RequestEditorState::default();
+        let mut request = Request {
+            kind: probe_core::RequestKind::Http {
+                body: Some(RequestBody::Single(Body::Raw(probe_core::RawBody {
+                    kind: RawBodyKind::Json,
+                    data: r#"{"orig":1}"#.into(),
+                }))),
+            },
+            ..Default::default()
+        };
+
+        // Promoting a single body preserves it as named variant 0 with origin Some(0).
+        editor
+            .create_body_variant(key, &mut request, "Form Variant")
+            .unwrap();
+        let RequestBody::Variants(variants) = request.http_body().unwrap() else {
+            panic!("expected variants");
+        };
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].title, "JSON");
+        assert!(!variants[0].selected);
+        assert_eq!(variants[1].title, "Form Variant");
+        assert!(variants[1].selected);
+
+        // Switching body kind on variant 1 must not disturb variant 0.
+        editor.switch_body_kind(key, &mut request, BodyEditorKind::Form);
+        if let Some(Body::FormUrlEncoded(fields)) = request.selected_http_body_mut().unwrap() {
+            fields.push(probe_core::FormField {
+                name: "k".into(),
+                value: "v".into(),
+                disabled: false,
+            });
+        }
+        let v1_id = editor.active_variant_id(key).unwrap();
+
+        // Switch back to variant 0, edit its raw JSON, switch to variant 1: both edits persist.
+        editor.select_body_variant(key, &mut request, 0).unwrap();
+        let v0_id = editor.active_variant_id(key).unwrap();
+        assert_ne!(v0_id, v1_id);
+        super::raw_body_mut(&mut request).unwrap().push(' ');
+        editor.select_body_variant(key, &mut request, 1).unwrap();
+        assert_eq!(super::body_kind(&request), "Form");
+
+        // Duplicate, reorder, acknowledge in-flight save while a newer variant is added.
+        let dup_idx = editor.duplicate_body_variant(key, &mut request, 1).unwrap();
+        assert_eq!(dup_idx, 2);
+        let saved_ids = editor.snapshot_variant_save(key, &request);
+        editor
+            .create_body_variant(key, &mut request, "Added While Saving")
+            .unwrap();
+        editor.acknowledge_saved_variants(key, &saved_ids);
+        let update = probe_core::RequestUpdate {
+            body: probe_core::FieldPatch::Set(request.http_body().unwrap().clone()),
+            ..Default::default()
+        };
+        let (origins, _) = editor.variant_origins_for_update(key, &update);
+        assert_eq!(
+            origins,
+            Some(probe_core::VariantOrigins::FromVariants(vec![
+                Some(0),
+                Some(1),
+                Some(2),
+                None,
+            ]))
+        );
+
+        // Collapse records the kept variant's origin.
+        editor.select_body_variant(key, &mut request, 1).unwrap();
+        editor.collapse_body_variants(key, &mut request).unwrap();
+        assert!(matches!(
+            request.http_body(),
+            Some(RequestBody::Single(Body::FormUrlEncoded(_)))
+        ));
+        let collapse_update = probe_core::RequestUpdate {
+            body: probe_core::FieldPatch::Set(request.http_body().unwrap().clone()),
+            ..Default::default()
+        };
+        let (collapse_origins, _) = editor.variant_origins_for_update(key, &collapse_update);
+        assert_eq!(
+            collapse_origins,
+            Some(probe_core::VariantOrigins::CollapsedFrom(Some(1)))
+        );
+    }
+
+    #[test]
+    fn collapse_and_repromotion_keep_unsaved_variant_lineage() {
+        let key = request_key();
+        let mut editor = RequestEditorState::default();
+        let mut request = Request {
+            kind: probe_core::RequestKind::Http {
+                body: Some(RequestBody::Single(Body::Raw(probe_core::RawBody {
+                    kind: RawBodyKind::Json,
+                    data: "original".into(),
+                }))),
+            },
+            ..Request::default()
+        };
+        editor
+            .create_body_variant(key, &mut request, "new")
+            .unwrap();
+        let ids = editor.snapshot_variant_save(key, &request);
+        editor.collapse_body_variants(key, &mut request).unwrap();
+        let update = probe_core::RequestUpdate {
+            body: probe_core::FieldPatch::Set(request.http_body().unwrap().clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            editor.variant_origins_for_update(key, &update).0,
+            Some(probe_core::VariantOrigins::CollapsedFrom(None))
+        );
+        editor.acknowledge_saved_variants(key, &ids);
+        assert_eq!(
+            editor.variant_origins_for_update(key, &update).0,
+            Some(probe_core::VariantOrigins::CollapsedFrom(Some(1)))
+        );
+        editor
+            .create_body_variant(key, &mut request, "another")
+            .unwrap();
+        let update = probe_core::RequestUpdate {
+            body: probe_core::FieldPatch::Set(request.http_body().unwrap().clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            editor.variant_origins_for_update(key, &update).0,
+            Some(probe_core::VariantOrigins::FromVariants(vec![
+                Some(1),
+                None
+            ]))
+        );
+    }
+
+    #[test]
+    fn failed_variant_creation_keeps_the_original_body() {
+        let key = request_key();
+        let mut editor = RequestEditorState::default();
+        let mut request = Request {
+            kind: RequestKind::Http {
+                body: Some(RequestBody::Single(Body::Raw(probe_core::RawBody {
+                    kind: RawBodyKind::Json,
+                    data: "original".into(),
+                }))),
+            },
+            ..Default::default()
+        };
+        let original = request.clone();
+        assert!(editor.create_body_variant(key, &mut request, "").is_err());
+        assert_eq!(request, original);
+        assert!(editor.collapse_body_variants(key, &mut request).is_err());
+        assert_eq!(request, original);
+    }
+
+    #[test]
+    fn in_flight_save_rebases_duplicate_and_repromoted_single() {
+        let key = request_key();
+        let mut editor = RequestEditorState::default();
+        let mut request = Request {
+            kind: RequestKind::Http {
+                body: Some(RequestBody::Single(Body::Raw(probe_core::RawBody {
+                    kind: RawBodyKind::Json,
+                    data: "original".into(),
+                }))),
+            },
+            ..Default::default()
+        };
+        editor
+            .create_body_variant(key, &mut request, "new")
+            .unwrap();
+        let snapshot = editor.snapshot_variant_save(key, &request);
+        editor.duplicate_body_variant(key, &mut request, 1).unwrap();
+        editor.acknowledge_saved_variants(key, &snapshot);
+        assert_eq!(editor.variant_tracks[&key][2].origin, Some(1));
+        editor.collapse_body_variants(key, &mut request).unwrap();
+        let snapshot = editor.snapshot_variant_save(key, &request);
+        editor
+            .create_body_variant(key, &mut request, "later")
+            .unwrap();
+        editor.acknowledge_saved_variants(key, &snapshot);
+        assert_eq!(editor.variant_tracks[&key][0].origin, Some(0));
+        assert_eq!(editor.variant_tracks[&key][1].origin, None);
+    }
+
+    #[test]
+    fn discard_and_reload_clear_stale_variant_tracks_origins_and_http_drafts() {
+        let key = request_key();
+        let mut editor = RequestEditorState::default();
+        let saved = Request {
+            kind: probe_core::RequestKind::Http {
+                body: Some(RequestBody::Variants(vec![
+                    probe_core::BodyVariant {
+                        title: "A".into(),
+                        selected: true,
+                        body: Body::Raw(probe_core::RawBody {
+                            kind: RawBodyKind::Json,
+                            data: "{}".into(),
+                        }),
+                    },
+                    probe_core::BodyVariant {
+                        title: "B".into(),
+                        selected: false,
+                        body: Body::Raw(probe_core::RawBody {
+                            kind: RawBodyKind::Text,
+                            data: "hi".into(),
+                        }),
+                    },
+                ])),
+            },
+            ..Default::default()
+        };
+        editor.sync_variant_tracks(key, &saved);
+        let mut draft = saved.clone();
+        // Reorder [B, A] then discard back to saved [A, B].
+        editor.reorder_body_variant(key, &mut draft, 1, 0).unwrap();
+        editor.switch_body_kind(key, &mut draft, BodyEditorKind::Form);
+        editor.collapse_body_variants(key, &mut draft).unwrap();
+        editor.discard_request_edits(key, &saved);
+        let update = probe_core::RequestUpdate {
+            body: probe_core::FieldPatch::Set(saved.http_body().unwrap().clone()),
+            ..Default::default()
+        };
+        let (origins, _) = editor.variant_origins_for_update(key, &update);
+        assert_eq!(
+            origins,
+            Some(probe_core::VariantOrigins::FromVariants(vec![
+                Some(0),
+                Some(1),
+            ]))
+        );
+
+        // Single-body HTTP editor slots and drafts are cleared when request kind changes.
+        let single_http = Request {
+            kind: probe_core::RequestKind::Http {
+                body: Some(RequestBody::Single(Body::Raw(probe_core::RawBody {
+                    kind: RawBodyKind::Json,
+                    data: r#"{"draft":1}"#.into(),
+                }))),
+            },
+            ..Default::default()
+        };
+        editor.discard_request_edits(key, &single_http);
+        let _ = editor.editor(key, "body-json");
+        let mut single_mut = single_http.clone();
+        editor.switch_body_kind(key, &mut single_mut, BodyEditorKind::Form);
+        let changed = Request {
+            kind: probe_core::RequestKind::Http {
+                body: Some(RequestBody::Single(Body::Raw(probe_core::RawBody {
+                    kind: RawBodyKind::Text,
+                    data: "external".into(),
+                }))),
+            },
+            ..Default::default()
+        };
+        editor.invalidate_changed_editors(key, &single_http, &changed);
+        assert!(editor.editors.borrow().get(&(key, "body-json")).is_none());
+        let mut check_draft = changed;
+        editor.switch_body_kind(key, &mut check_draft, BodyEditorKind::Json);
+        assert_eq!(super::raw_body_mut(&mut check_draft).unwrap(), "external");
+
+        // Empty variant lists can be recovered by creating a first variant.
+        let mut empty = Request {
+            kind: probe_core::RequestKind::Http {
+                body: Some(RequestBody::Variants(Vec::new())),
+            },
+            ..Default::default()
+        };
+        editor
+            .create_body_variant(key, &mut empty, "Recovered")
+            .unwrap();
+        let Some(RequestBody::Variants(recovered)) = empty.http_body() else {
+            panic!("expected recovered variants");
+        };
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].title, "Recovered");
+        assert!(recovered[0].selected);
+        assert!(editor.active_variant_id(key).is_some());
     }
 
     #[test]

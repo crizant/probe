@@ -2582,3 +2582,534 @@ fn http_field_writes_reject_invalid_values_and_graphql_bodies() {
     );
     fs::remove_file(workspace).unwrap();
 }
+
+#[test]
+fn cli_manages_http_and_graphql_body_variants_and_runs_override_without_persisting() {
+    let workspace = temporary_path("cli-body-variants.yml");
+    fs::write(
+        &workspace,
+        concat!(
+            "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+            "  - info: { name: HttpItem, type: http }\n    http:\n      method: POST\n",
+            "      url: http://127.0.0.1:1/test\n      body:\n",
+            "        type: json\n        data: '{\"v\":1}'\n        x-keep: single\n",
+            "  - info: { name: GraphqlItem, type: graphql }\n    graphql:\n      method: POST\n",
+            "      url: http://127.0.0.1:1/graphql\n      body:\n",
+            "        query: 'query One { one }'\n",
+            "  - info: { name: Socket, type: websocket }\n    websocket:\n",
+            "      url: wss://example.com/ws\n",
+        ),
+    )
+    .unwrap();
+
+    let run_json = |args: &[&str]| -> Value {
+        let output = probe().args(args).arg("--json").output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "args={args:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["schemaVersion"], 1);
+        value
+    };
+    let ws_str = workspace.to_str().unwrap();
+
+    // Single HTTP body promotes existing body as named variant.
+    let single = run_json(&["request", "variant", "list", ws_str, "items/0"]);
+    assert_eq!(single["mode"], "single");
+    assert_eq!(single["validSelection"], true);
+
+    let created = run_json(&[
+        "request",
+        "variant",
+        "create",
+        ws_str,
+        "items/0",
+        "--title",
+        "Alt",
+        "--existing-title",
+        "Primary",
+        "--body",
+        r#"{"type":"text","data":"alt-payload"}"#,
+    ]);
+    assert_eq!(created["operation"], "create");
+    assert_eq!(created["mode"], "variants");
+    assert_eq!(created["selectedIndex"], 0);
+    assert_eq!(created["variants"][0]["title"], "Primary");
+    assert_eq!(created["variants"][0]["selected"], true);
+    assert_eq!(created["variants"][1]["title"], "Alt");
+    assert_eq!(created["variants"][1]["selected"], false);
+    assert!(
+        fs::read_to_string(&workspace)
+            .unwrap()
+            .contains("x-keep: single")
+    );
+
+    // Rename, duplicate, reorder, select.
+    let renamed = run_json(&[
+        "request",
+        "variant",
+        "rename",
+        ws_str,
+        "items/0",
+        "--variant",
+        "Alt",
+        "--title",
+        "Secondary",
+    ]);
+    assert_eq!(renamed["variants"][1]["title"], "Secondary");
+    assert!(
+        fs::read_to_string(&workspace)
+            .unwrap()
+            .contains("x-keep: single")
+    );
+
+    let duplicated = run_json(&[
+        "request",
+        "variant",
+        "duplicate",
+        ws_str,
+        "items/0",
+        "--variant-index",
+        "1",
+    ]);
+    assert_eq!(duplicated["variants"].as_array().unwrap().len(), 3);
+    assert_eq!(duplicated["variants"][2]["title"], "Secondary copy");
+    assert_eq!(duplicated["selectedIndex"], 0);
+
+    let reordered = run_json(&[
+        "request",
+        "variant",
+        "reorder",
+        ws_str,
+        "items/0",
+        "--variant-index",
+        "2",
+        "--index",
+        "0",
+    ]);
+    assert_eq!(reordered["variants"][0]["title"], "Secondary copy");
+    assert_eq!(reordered["selectedIndex"], 1);
+
+    // Run with --variant without changing persisted selection.
+    let (url, server) = serve_once(b"ok".to_vec(), "text/plain");
+    set_fields(&workspace, "items/0", &["--url", &format!("{url}/test")]);
+    let before_run = fs::read(&workspace).unwrap();
+    run_json(&[
+        "request",
+        "run",
+        ws_str,
+        "items/0",
+        "--variant",
+        "Secondary",
+    ]);
+    let received = server.join().unwrap();
+    assert_eq!(received.body, b"alt-payload");
+    assert_eq!(fs::read(&workspace).unwrap(), before_run);
+    // Persisted selection must still be index 1 ("Primary").
+    let after_run = run_json(&["request", "variant", "list", ws_str, "items/0"]);
+    assert_eq!(after_run["selectedIndex"], 1);
+    assert_eq!(after_run["variants"][1]["title"], "Primary");
+
+    // Delete selected variant selects adjacent.
+    let after_delete = run_json(&[
+        "request",
+        "variant",
+        "delete",
+        ws_str,
+        "items/0",
+        "--variant-index",
+        "1",
+    ]);
+    assert_eq!(after_delete["variants"].as_array().unwrap().len(), 2);
+    assert_eq!(after_delete["selectedIndex"], 1);
+
+    // Select index 0, then collapse back to single body.
+    run_json(&[
+        "request",
+        "variant",
+        "select",
+        ws_str,
+        "items/0",
+        "--variant-index",
+        "0",
+    ]);
+    let collapsed = run_json(&["request", "variant", "collapse", ws_str, "items/0"]);
+    assert_eq!(collapsed["mode"], "single");
+    let get_http = request_json(&workspace, "items/0");
+    assert_eq!(get_http["body"]["mode"], "single");
+    assert_eq!(get_http["body"]["value"]["data"], "alt-payload");
+
+    // GraphQL variant creation and overrides use the native operation payload.
+    run_json(&[
+        "request",
+        "variant",
+        "create",
+        ws_str,
+        "items/1",
+        "--title",
+        "Two",
+        "--graphql-query",
+        "query Two { two }",
+        "--graphql-operation-name",
+        r#""Two""#,
+        "--graphql-variables",
+        r#"{"id":2}"#,
+    ]);
+    let gql_dry = run_json(&[
+        "request",
+        "run",
+        ws_str,
+        "items/1",
+        "--variant",
+        "Two",
+        "--dry-run",
+    ]);
+    assert_eq!(gql_dry["request"]["graphql"]["query"], "query Two { two }");
+    let (url, server) = serve_once(br#"{"data":{"two":true}}"#.to_vec(), "application/json");
+    set_fields(&workspace, "items/1", &["--url", &format!("{url}/graphql")]);
+    let before_run = fs::read(&workspace).unwrap();
+    run_json(&["request", "run", ws_str, "items/1", "--variant-index", "1"]);
+    let received = server.join().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&received.body).unwrap(),
+        serde_json::json!({
+            "query": "query Two { two }",
+            "operationName": "Two",
+            "variables": {"id": 2},
+        })
+    );
+    assert_eq!(fs::read(&workspace).unwrap(), before_run);
+    let gql_list = run_json(&["request", "variant", "list", ws_str, "items/1"]);
+    assert_eq!(gql_list["selectedIndex"], 0);
+    assert_eq!(gql_list["variants"][0]["title"], "Default");
+
+    // Delete last remaining variant fails once only one variant exists.
+    run_json(&[
+        "request",
+        "variant",
+        "delete",
+        ws_str,
+        "items/1",
+        "--variant",
+        "Two",
+    ]);
+    let delete_last = probe()
+        .args(["request", "variant", "delete"])
+        .arg(&workspace)
+        .args(["items/1", "--variant-index", "0", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(delete_last.status.code(), Some(2));
+
+    // WebSocket rejects body variant commands and --variant on run.
+    let ws_list = probe()
+        .args(["request", "variant", "list"])
+        .arg(&workspace)
+        .args(["items/2", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ws_list.status.code(), Some(2));
+    let ws_run = probe()
+        .args(["request", "run"])
+        .arg(&workspace)
+        .args(["items/2", "--variant", "One", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ws_run.status.code(), Some(2));
+
+    fs::remove_file(workspace).unwrap();
+}
+
+#[test]
+fn cli_variant_list_inspects_invalid_selection_and_select_repairs_it() {
+    let workspace = temporary_path("cli-variant-invalid.yml");
+    let source = concat!(
+        "opencollection: 1.0.0\ninfo: { name: Invalid }\nbundled: true\nitems:\n",
+        "  - info: { name: Multi, type: http }\n    http:\n      method: POST\n",
+        "      url: https://example.com/multi\n      body:\n",
+        "        - { title: One, selected: true, body: { type: text, data: a } }\n",
+        "        - { title: Two, selected: true, body: { type: text, data: b } }\n",
+    );
+    fs::write(&workspace, source).unwrap();
+    let ws_str = workspace.to_str().unwrap();
+
+    let listed = probe()
+        .args(["request", "variant", "list", ws_str, "items/0", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(listed.status.code(), Some(0));
+    let listed_json: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed_json["validSelection"], false);
+    assert_eq!(listed_json["selectionIssue"], "multiple_selected");
+    assert!(listed_json["selectedIndex"].is_null());
+
+    // Mutating operations that require a valid selection refuse without modifying the file.
+    for args in [
+        vec![
+            "request", "variant", "create", ws_str, "items/0", "--title", "Three",
+        ],
+        vec![
+            "request",
+            "variant",
+            "duplicate",
+            ws_str,
+            "items/0",
+            "--variant-index",
+            "0",
+        ],
+        vec![
+            "request",
+            "variant",
+            "delete",
+            ws_str,
+            "items/0",
+            "--variant-index",
+            "0",
+        ],
+        vec!["request", "variant", "collapse", ws_str, "items/0"],
+    ] {
+        let out = probe().args(args).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        assert_eq!(fs::read_to_string(&workspace).unwrap(), source);
+    }
+
+    // Explicit select repairs the selection.
+    let fixed = probe()
+        .args([
+            "request",
+            "variant",
+            "select",
+            ws_str,
+            "items/0",
+            "--variant",
+            "Two",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fixed.status.code(), Some(0));
+    let fixed_json: Value = serde_json::from_slice(&fixed.stdout).unwrap();
+    assert_eq!(fixed_json["validSelection"], true);
+    assert_eq!(fixed_json["selectedIndex"], 1);
+    fs::remove_file(workspace).unwrap();
+}
+
+#[test]
+fn cli_recovers_empty_variants_keeps_request_set_atomic_and_uses_stable_exit_codes() {
+    let workspace = temporary_path("cli-variant-edge-cases.yml");
+    let source = concat!(
+        "opencollection: 1.0.0\ninfo: { name: Edge }\nbundled: true\nitems:\n",
+        "  - info: { name: EmptyHttp, type: http }\n    http:\n      method: POST\n",
+        "      url: https://example.com/empty\n      body: []\n",
+        "  - info: { name: EmptyGql, type: graphql }\n    graphql:\n      method: POST\n",
+        "      url: https://example.com/gql-empty\n      body: []\n",
+        "  - info: { name: InvalidGql, type: graphql }\n    graphql:\n      method: POST\n",
+        "      url: https://example.com/old\n      body:\n",
+        "        - { title: One, selected: true, body: { query: 'query { one }' } }\n",
+        "        - { title: Two, selected: true, body: { query: 'query { two }' } }\n",
+        "  - info: { name: SingleHttp, type: http }\n    http:\n      method: POST\n",
+        "      url: https://example.com/single\n      body: { type: text, data: hi }\n",
+    );
+    fs::write(&workspace, source).unwrap();
+    let ws = workspace.to_str().unwrap();
+
+    // `request set` on invalid GraphQL selection must fail BEFORE mutating disk.
+    let bad_set = probe()
+        .args([
+            "request",
+            "set",
+            ws,
+            "items/2",
+            "--url",
+            "https://example.com/new",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_set.status.code(), Some(5));
+    let bad_set_json: Value = serde_json::from_slice(&bad_set.stdout).unwrap();
+    assert_eq!(bad_set_json["error"]["category"], "request_configuration");
+    assert_eq!(fs::read_to_string(&workspace).unwrap(), source);
+
+    // Invalid CLI input arguments return exit code 2.
+    for (args, expected_category) in [
+        (
+            vec![
+                "request", "variant", "create", ws, "items/3", "--title", "   ",
+            ],
+            "invalid_arguments",
+        ),
+        (
+            vec![
+                "request",
+                "variant",
+                "create",
+                ws,
+                "items/3",
+                "--title",
+                "Alt",
+                "--existing-title",
+                "   ",
+            ],
+            "invalid_arguments",
+        ),
+        (
+            vec![
+                "request", "variant", "create", ws, "items/3", "--title", "Alt", "--index", "99",
+            ],
+            "invalid_index",
+        ),
+    ] {
+        let out = probe().args(args).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["error"]["category"], expected_category);
+    }
+
+    // Empty variant lists can be recovered with `create` (HTTP & GraphQL).
+    for selector in ["items/0", "items/1"] {
+        let out = probe()
+            .args([
+                "request", "variant", "create", ws, selector, "--title", "First", "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["validSelection"], true);
+        assert_eq!(value["selectedIndex"], 0);
+        assert_eq!(value["variants"][0]["title"], "First");
+        assert_eq!(value["variants"][0]["selected"], true);
+    }
+
+    // Out-of-bounds reorder `--index` returns invalid_index (exit 2).
+    let bad_reorder = probe()
+        .args([
+            "request",
+            "variant",
+            "reorder",
+            ws,
+            "items/0",
+            "--variant-index",
+            "0",
+            "--index",
+            "5",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_reorder.status.code(), Some(2));
+    let bad_reorder_json: Value = serde_json::from_slice(&bad_reorder.stdout).unwrap();
+    assert_eq!(bad_reorder_json["error"]["category"], "invalid_index");
+
+    // Target resolution & missing-variants failures return request_configuration (exit 5).
+    for args in [
+        vec![
+            "request",
+            "variant",
+            "select",
+            ws,
+            "items/0",
+            "--variant",
+            "Missing",
+        ],
+        vec![
+            "request",
+            "variant",
+            "select",
+            ws,
+            "items/0",
+            "--variant-index",
+            "99",
+        ],
+        vec![
+            "request",
+            "variant",
+            "select",
+            ws,
+            "items/3",
+            "--variant-index",
+            "0",
+        ],
+    ] {
+        let out = probe().args(args).arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["error"]["category"], "request_configuration");
+    }
+
+    fs::remove_file(workspace).unwrap();
+}
+
+#[test]
+fn graphql_variant_create_persists_each_optional_field_on_its_own() {
+    let workspace = temporary_path("graphql-variant-create-fields.yml");
+    fs::write(&workspace, concat!(
+        "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+        "  - info: { name: Native, type: graphql }\n    graphql:\n      method: POST\n",
+        "      url: https://example.test/graphql\n      body: { query: 'query { a }', x-extra: original }\n",
+    )).unwrap();
+    let run = |args: &[&str]| {
+        let output = probe()
+            .args(["request", "variant"])
+            .arg(args[0])
+            .arg(&workspace)
+            .arg("items/0")
+            .args(&args[1..])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    for (offset, (flag, input, field, expected)) in [
+        (
+            "--graphql-query",
+            "query { b }",
+            "query",
+            serde_json::json!("query { b }"),
+        ),
+        (
+            "--graphql-variables",
+            r#"{"id":3}"#,
+            "variables",
+            serde_json::json!({"id": 3}),
+        ),
+        (
+            "--graphql-operation-name",
+            r#""Named""#,
+            "operationName",
+            serde_json::json!("Named"),
+        ),
+        (
+            "--graphql-extensions",
+            r#"{"cache":true}"#,
+            "extensions",
+            serde_json::json!({"cache": true}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = (offset + 1).to_string();
+        run(&[
+            "create", "--title", field, "--index", &index, flag, input, "--json",
+        ]);
+        let output = run(&["list", "--json"]);
+        let listed: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(listed["variants"][offset + 1]["graphql"][field], expected);
+    }
+    run(&["rename", "--variant", "Default", "--title", "Primary"]);
+    let output = String::from_utf8(run(&["list"])).unwrap();
+    assert!(output.contains("Primary"), "{output}");
+    let yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&workspace).unwrap()).unwrap();
+    assert_eq!(
+        yaml["items"][0]["graphql"]["body"][0]["body"]["x-extra"],
+        "original"
+    );
+    fs::remove_file(workspace).unwrap();
+}

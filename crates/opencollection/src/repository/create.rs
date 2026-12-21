@@ -309,52 +309,6 @@ fn collection_item_value(item: &CollectionItem) -> Result<Value, RequestProtocol
     })
 }
 
-fn graphql_body_value(body: &probe_core::GraphqlBody) -> Value {
-    match body {
-        probe_core::GraphqlBody::Single(operation) => graphql_operation_value(operation),
-        probe_core::GraphqlBody::Variants(variants) => Value::Sequence(
-            variants
-                .iter()
-                .map(|variant| {
-                    let mut value = serde_yaml_ng::Mapping::new();
-                    value.insert(string_key("title"), Value::String(variant.title.clone()));
-                    if variant.selected {
-                        value.insert(string_key("selected"), Value::Bool(true));
-                    }
-                    value.insert(string_key("body"), graphql_operation_value(&variant.body));
-                    Value::Mapping(value)
-                })
-                .collect(),
-        ),
-    }
-}
-
-fn graphql_operation_value(operation: &probe_core::GraphqlOperation) -> Value {
-    let mut value = serde_yaml_ng::Mapping::new();
-    if let Some(query) = &operation.query {
-        value.insert(string_key("query"), Value::String(query.clone()));
-    }
-    if let Some(variables) = &operation.variables {
-        value.insert(
-            string_key("variables"),
-            Value::String(serde_json::Value::Object(variables.clone()).to_string()),
-        );
-    }
-    if let Some(operation_name) = &operation.operation_name {
-        value.insert(
-            string_key("operationName"),
-            Value::String(operation_name.clone()),
-        );
-    }
-    if let Some(extensions) = &operation.extensions {
-        value.insert(
-            string_key("extensions"),
-            Value::String(serde_json::Value::Object(extensions.clone()).to_string()),
-        );
-    }
-    Value::Mapping(value)
-}
-
 fn item_info_value(metadata: &probe_core::ItemMetadata, item_type: &str) -> serde_yaml_ng::Mapping {
     let mut info = serde_yaml_ng::Mapping::new();
     info.insert(string_key("type"), Value::String(item_type.to_owned()));

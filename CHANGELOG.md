@@ -6,6 +6,12 @@ Release dates use Australia/Brisbane time (UTC+10).
 
 ## [Unreleased]
 
+### Added
+
+- Manage HTTP and GraphQL body variants in the desktop request editor and CLI.
+  Use `probe request run --variant` to send a specific variant without changing
+  the saved selection.
+
 ## [2.4.3] - 2026-11-06
 
 ### Changed

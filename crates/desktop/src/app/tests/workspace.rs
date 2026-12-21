@@ -974,6 +974,127 @@ fn saving_detached_request_keeps_unrelated_request_dirty(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn saving_detached_variants_clears_dirty_state(cx: &mut TestAppContext) {
+    cx.update(Theme::init);
+    let window = cx.open_window(size(px(900.0), px(640.0)), |window, cx| {
+        ProbeApp::new(window, cx)
+    });
+    let fixture = writable_structure_fixture("save-detached-variants-clean");
+    let workspace = probe_opencollection::load_workspace(&fixture).unwrap();
+    window
+        .update(cx, |view, window, cx| {
+            view.session_store = None;
+            view.set_workspace(fixture.clone(), workspace);
+            view.new_detached_request(probe_core::RequestProtocol::Http, window, cx);
+            let key = view.shell.active_tab().unwrap();
+            let request = view
+                .loaded_workspace
+                .as_mut()
+                .unwrap()
+                .request_mut(key)
+                .unwrap();
+            view.request_editor
+                .create_body_variant(key, request, "First")
+                .unwrap();
+            view.request_editor
+                .create_body_variant(key, request, "Second")
+                .unwrap();
+            view.persist_detached_request(key, "Variants".to_owned(), None, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, _| {
+            let key = view.shell.active_tab().unwrap();
+            assert!(!view.detached_requests.contains(&key));
+            assert!(!view.request_is_dirty(key));
+        })
+        .unwrap();
+    fs::remove_file(fixture).unwrap();
+}
+
+#[gpui_kit::test]
+fn detached_variant_edits_during_save_preserve_origins(cx: &mut TestAppContext) {
+    cx.update(Theme::init);
+    let window = cx.open_window(size(px(900.0), px(640.0)), |window, cx| {
+        ProbeApp::new(window, cx)
+    });
+    let fixture = writable_structure_fixture("save-detached-variants-in-flight");
+    let workspace = probe_opencollection::load_workspace(&fixture).unwrap();
+    window
+        .update(cx, |view, window, cx| {
+            view.session_store = None;
+            view.set_workspace(fixture.clone(), workspace);
+            view.new_detached_request(probe_core::RequestProtocol::Http, window, cx);
+            let key = view.shell.active_tab().unwrap();
+            let request = view
+                .loaded_workspace
+                .as_mut()
+                .unwrap()
+                .request_mut(key)
+                .unwrap();
+            view.request_editor
+                .create_body_variant(key, request, "First")
+                .unwrap();
+            view.request_editor
+                .create_body_variant(key, request, "Second")
+                .unwrap();
+            view.persist_detached_request(key, "Variants".to_owned(), None, window, cx);
+            let request = view
+                .loaded_workspace
+                .as_mut()
+                .unwrap()
+                .request_mut(key)
+                .unwrap();
+            view.request_editor
+                .create_body_variant(key, request, "Later")
+                .unwrap();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, _| {
+            let key = view.shell.active_tab().unwrap();
+            assert!(view.request_is_dirty(key));
+            let request = view
+                .loaded_workspace
+                .as_ref()
+                .unwrap()
+                .workspace()
+                .request(key)
+                .unwrap();
+            let update = probe_core::RequestUpdate {
+                body: probe_core::FieldPatch::Set(request.http_body().unwrap().clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                view.request_editor
+                    .variant_origins_for_update(key, &update)
+                    .0,
+                Some(probe_core::VariantOrigins::FromVariants(vec![
+                    Some(0),
+                    Some(1),
+                    None
+                ]))
+            );
+        })
+        .unwrap();
+    let disk = probe_opencollection::load_workspace(&fixture).unwrap();
+    let request = disk
+        .requests()
+        .iter()
+        .find_map(|located| {
+            let request = disk.workspace().request(located.key())?;
+            (request.metadata.name.as_deref() == Some("Variants")).then_some(request)
+        })
+        .unwrap();
+    assert!(
+        matches!(request.http_body(), Some(probe_core::RequestBody::Variants(variants)) if variants.len() == 2)
+    );
+    fs::remove_file(fixture).unwrap();
+}
+
+#[gpui_kit::test]
 fn editing_detached_request_during_save_keeps_the_edit_dirty(cx: &mut TestAppContext) {
     cx.update(Theme::init);
     let window = cx.open_window(size(px(900.0), px(640.0)), |window, cx| {
