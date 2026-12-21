@@ -46,8 +46,8 @@ impl KeyValueEditorKind {
                     }
                 }
                 Self::Form => {
-                    let Some(RequestBody::Single(Body::FormUrlEncoded(fields))) =
-                        request.http_body()
+                    let Some(Body::FormUrlEncoded(fields)) =
+                        request.selected_http_body().ok().flatten()
                     else {
                         return None;
                     };
@@ -87,8 +87,8 @@ impl KeyValueEditorKind {
                 }
             }
             Self::Form => {
-                let Some(RequestBody::Single(Body::FormUrlEncoded(fields))) =
-                    request.http_body_mut()
+                let Some(Body::FormUrlEncoded(fields)) =
+                    request.selected_http_body_mut().ok().flatten()
                 else {
                     return None;
                 };
@@ -118,8 +118,8 @@ impl KeyValueEditorKind {
             Self::Query => remove_at(&mut request.query_parameters, index),
             Self::Headers => remove_at(&mut request.headers, index),
             Self::Form => {
-                if let Some(RequestBody::Single(Body::FormUrlEncoded(fields))) =
-                    request.http_body_mut()
+                if let Some(Body::FormUrlEncoded(fields)) =
+                    request.selected_http_body_mut().ok().flatten()
                 {
                     remove_at(fields, index);
                 }
@@ -141,8 +141,8 @@ impl KeyValueEditorKind {
                 disabled: false,
             }),
             Self::Form => {
-                if let Some(RequestBody::Single(Body::FormUrlEncoded(fields))) =
-                    request.http_body_mut()
+                if let Some(Body::FormUrlEncoded(fields)) =
+                    request.selected_http_body_mut().ok().flatten()
                 {
                     fields.push(FormField {
                         name: String::new(),
@@ -251,12 +251,34 @@ impl ProbeApp {
         list_scroll: Option<&components::ListScroll>,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
+        let variant_suffix = if kind == KeyValueEditorKind::Form {
+            self.request_editor
+                .active_variant_id(key)
+                .map_or_else(String::new, |id| format!("-v{id}"))
+        } else {
+            String::new()
+        };
         let mut rows = div().flex().flex_col().gap(px(theme.metrics.spacing_2));
         for (index, row) in kind.rows(request).enumerate() {
             let name_view = cx.weak_entity();
             let value_view = cx.weak_entity();
             let enabled_view = cx.weak_entity();
             let remove_view = cx.weak_entity();
+            let name_id = if variant_suffix.is_empty() {
+                ElementId::from((kind.name_id(), index))
+            } else {
+                ElementId::from(format!("{}-{index}{variant_suffix}", kind.name_id()))
+            };
+            let value_id = if variant_suffix.is_empty() {
+                ElementId::from((kind.value_id(), index))
+            } else {
+                ElementId::from(format!("{}-{index}{variant_suffix}", kind.value_id()))
+            };
+            let enabled_id = if variant_suffix.is_empty() {
+                ElementId::from((kind.enabled_id(), index))
+            } else {
+                ElementId::from(format!("{}-{index}{variant_suffix}", kind.enabled_id()))
+            };
             rows = rows.child(
                 components::editor_key_value_row(theme)
                     .when(
@@ -274,7 +296,7 @@ impl ProbeApp {
                             .child(
                                 components::variable_text_input(
                                     theme,
-                                    (kind.name_id(), index),
+                                    name_id,
                                     row.name.to_owned(),
                                     kind.name_placeholder(),
                                     self.variable_context(cx),
@@ -309,7 +331,7 @@ impl ProbeApp {
                             .child(
                                 components::variable_text_input(
                                     theme,
-                                    (kind.value_id(), index),
+                                    value_id,
                                     row.value.to_owned(),
                                     "Value",
                                     self.variable_context(cx),
@@ -333,7 +355,7 @@ impl ProbeApp {
                     )
                     .child(components::switch(
                         theme,
-                        (kind.enabled_id(), index),
+                        enabled_id,
                         kind.enable_label(),
                         !row.disabled,
                         false,

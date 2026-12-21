@@ -507,7 +507,7 @@ fn body_summary(body: Option<&RequestBody>) -> &'static str {
     }
 }
 
-fn graphql_json(graphql: &GraphqlOperation) -> Value {
+pub(super) fn graphql_json(graphql: &GraphqlOperation) -> Value {
     json!({
         "extensions": graphql.extensions,
         "operationName": graphql.operation_name,
@@ -540,7 +540,7 @@ fn request_body_json(body: &RequestBody) -> Value {
     }
 }
 
-fn body_json(body: &Body) -> Value {
+pub(super) fn body_json(body: &Body) -> Value {
     match body {
         Body::Raw(body) => json!({
             "data": body.data,
@@ -581,7 +581,7 @@ fn body_json(body: &Body) -> Value {
     }
 }
 
-const fn raw_body_kind(kind: &RawBodyKind) -> &'static str {
+pub(super) const fn raw_body_kind(kind: &RawBodyKind) -> &'static str {
     match kind {
         RawBodyKind::Json => "json",
         RawBodyKind::Text => "text",

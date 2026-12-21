@@ -18,6 +18,7 @@ mod request;
 mod request_input;
 mod streaming;
 mod structure;
+mod variant;
 mod workspace;
 
 use command::{Command, parse as parse_command};
@@ -133,6 +134,7 @@ pub const fn help() -> &'static str {
         "  request set <path> <selector>       Set and persist request fields, description, or docs\n",
         "  request unset <path> <selector>     Remove request description or docs\n",
         "  request import curl <workspace> --name <name>  Import cURL from stdin or --file\n",
+        "  request variant <subcommand>        Manage HTTP and GraphQL body variants\n",
         "  request create|rename|delete|move|reorder   Edit request structure\n",
         "  folder list <path>                  List folders\n",
         "  folder get <path> <selector>        Show one folder's description and docs\n",
@@ -161,6 +163,11 @@ pub const fn help() -> &'static str {
         "      --timeout <seconds>    Bound a live WebSocket run (positive integer)\n",
         "      --show-headers         Include HTTP/GraphQL response headers in human output\n",
         "      --var <NAME=VALUE>     Override a variable for this request execution; may be repeated\n",
+        "      --variant <title>      Select a body variant by exact title\n",
+        "      --variant-index <n>    Select a body variant by zero-based index\n",
+        "      --title <title>        Set a body variant title\n",
+        "      --existing-title <title>  Title for the preserved single body when creating the first variant\n",
+        "      --select               Select the created or duplicated body variant\n",
         "      --secret-provider env  Resolve declared secrets from process environment\n",
         "      --strict-variables      Reject request variables without an available value\n",
         "      --dry-run               Resolve a request without sending it\n",
@@ -240,11 +247,19 @@ const REQUEST_HELP: &str = concat!(
     "  list <path|->                 List requests and repository selectors\n",
     "  get <path|-> <selector> [--environment <name>] [--strict-variables]  Inspect one request\n",
     "  variables <path|-> <selector> [--environment <name>]  Discover referenced variables\n",
-    "  run <path|-> <selector> [--environment <name>] [--strict-variables] [--var <NAME=VALUE>]... [--secret-provider env] [--output <file>] [--show-headers] [--dry-run] [--assert <expr>]... [--no-assertions] [--send <text>]... [--send-binary <BASE64>]... [--stdin-format <text|binary>] [--max-messages <n>] [--timeout <seconds>]\n",
+    "  run <path|-> <selector> [--environment <name>] [--strict-variables] [--var <NAME=VALUE>]... [--variant <title> | --variant-index <n>] [--secret-provider env] [--output <file>] [--show-headers] [--dry-run] [--assert <expr>]... [--no-assertions] [--send <text>]... [--send-binary <BASE64>]... [--stdin-format <text|binary>] [--max-messages <n>] [--timeout <seconds>]\n",
     "  set <path> <selector> [--name <name>] [--method <method>] [--url <url>] [--description <text>] [--description-json <json>] [--docs <text>] [--headers <json-or-null>] [--query-parameters <json-or-null>] [--path-parameters <json-or-null>] [--body <json-or-null>] [--auth <json-or-null>] [--graphql-query <text>] [--graphql-variables <json-or-null>] [--graphql-operation-name <json-string-or-null>] [--graphql-extensions <json-or-null>]\n",
     "  unset <path> <selector> [--description] [--docs]  Remove description and/or docs from the file\n",
     "  create <path> --name <name> [--parent <folder>] [--index <index>] [--method <method>] [--url <url>] [--type http|graphql] [--headers <json-or-null>] [--query-parameters <json-or-null>] [--path-parameters <json-or-null>] [--body <json-or-null>] [--auth <json-or-null>] [--graphql-query <text>] [--graphql-variables <json-or-null>] [--graphql-operation-name <json-string-or-null>] [--graphql-extensions <json-or-null>]\n",
     "  import curl <workspace> --name <name> [--parent <folder>] [--index <index>] [--file <path>] [--json]\n",
+    "  variant list <path|-> <selector> [--json]\n",
+    "  variant create <path> <selector> --title <title> [--body <json>] [--graphql-query <text>] [--graphql-variables <json-or-null>] [--graphql-operation-name <json-string-or-null>] [--graphql-extensions <json-object-or-null>] [--existing-title <title>] [--index <index>] [--select] [--json]\n",
+    "  variant rename <path> <selector> (--variant <title> | --variant-index <n>) --title <new-title> [--json]\n",
+    "  variant duplicate <path> <selector> (--variant <title> | --variant-index <n>) [--title <new-title>] [--select] [--json]\n",
+    "  variant select <path> <selector> (--variant <title> | --variant-index <n>) [--json]\n",
+    "  variant reorder <path> <selector> (--variant <title> | --variant-index <n>) --index <index> [--json]\n",
+    "  variant delete <path> <selector> (--variant <title> | --variant-index <n>) [--json]\n",
+    "  variant collapse <path> <selector> [--variant <title> | --variant-index <n>] [--json]\n",
     "  rename <path> <selector> --name <name>\n",
     "  delete <path> <selector>\n",
     "  move <path> <selector> [--parent <folder>] [--index <index>]\n",
@@ -613,6 +628,7 @@ fn execute(
             selector,
             environment,
             variables,
+            variant,
             output,
             strict_variables,
             dry_run,
@@ -630,6 +646,7 @@ fn execute(
             &request::RunOptions {
                 environment: environment.as_deref(),
                 variables: &variables,
+                variant: variant.as_ref(),
                 output: output.as_ref(),
                 strict_variables,
                 dry_run,
@@ -646,6 +663,11 @@ fn execute(
             stdin,
             live,
         ),
+        Command::Variant {
+            input,
+            selector,
+            action,
+        } => variant::execute(&input, &selector, action, stdin),
         Command::Set {
             input,
             selector,

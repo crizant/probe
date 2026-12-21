@@ -13,8 +13,8 @@ use crate::response_viewer::join_header_lines;
 use crate::shell::PaneLayout;
 use crate::theme::Theme;
 use gpui_kit::base::{
-    Align, Button, Editor, ElementExt as _, FocusTrapElement as _, Input, InputBase,
-    POPUP_PRIORITY, Placement, Popover, Popup, Positioner, Select, Switch, SwitchThumb,
+    A11yDisabledExt as _, Align, Button, Editor, ElementExt as _, FocusTrapElement as _, Input,
+    InputBase, POPUP_PRIORITY, Placement, Popover, Popup, Positioner, Select, Switch, SwitchThumb,
     SwitchTrack, Toggle, ToggleGroup,
     actions::{Cancel, Confirm, SelectDown, SelectUp},
     input::{

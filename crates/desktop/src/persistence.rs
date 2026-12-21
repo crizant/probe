@@ -39,16 +39,6 @@ impl PersistenceState {
             })
     }
 
-    pub(crate) fn dirty_keys<'a>(
-        &'a self,
-        requests: impl IntoIterator<Item = (RequestKey, &'a Request)> + 'a,
-    ) -> Vec<RequestKey> {
-        requests
-            .into_iter()
-            .filter_map(|(key, request)| self.is_dirty(key, request).then_some(key))
-            .collect()
-    }
-
     pub(crate) fn enqueue(&mut self, keys: impl IntoIterator<Item = RequestKey>) {
         for key in keys {
             if !self.queue.contains(&key) {

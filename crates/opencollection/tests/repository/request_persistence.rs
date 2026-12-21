@@ -1005,6 +1005,364 @@ fn http_body_content_refuses_ambiguous_yaml_selection_without_writing() {
 }
 
 #[test]
+fn http_body_variant_structural_edits_preserve_unknown_yaml_and_unprojected_siblings() {
+    let path = temporary_path("http-variant-structural.yml");
+    fs::write(
+        &path,
+        concat!(
+            "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+            "  - info: { name: Single, type: http }\n    http:\n      method: POST\n",
+            "      url: https://example.com/single\n      body:\n",
+            "        type: json\n        data: '{\"orig\":1}'\n        x-single-extra: keep-single\n",
+            "  - info: { name: Multi, type: http }\n    http:\n      method: POST\n",
+            "      url: https://example.com/multi\n      body:\n",
+            "        - title: JSON\n          selected: true\n          x-variant-a: keep-a\n",
+            "          body:\n            type: json\n            data: '{\"a\":1}'\n",
+            "            x-body-a: keep-body-a\n",
+            "        - title: Future\n          body:\n",
+            "            type: future-kind\n            data: keep-future\n",
+            "        - title: Text\n          x-variant-b: keep-b\n",
+            "          body:\n            type: text\n            data: hello\n",
+            "            x-body-b: keep-body-b\n",
+        ),
+    )
+    .unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+
+    // Promote single body -> variants, preserving x-single-extra on variant 0.
+    let single_body = loaded
+        .workspace()
+        .request(loaded.request_key("items/0").unwrap())
+        .unwrap()
+        .selected_http_body()
+        .unwrap()
+        .unwrap()
+        .clone();
+    let (promoted_variants, _, _) = probe_core::promote_to_variants::<probe_core::BodyVariant>(
+        Some(single_body),
+        "JSON",
+        "Form",
+        Body::FormUrlEncoded(vec![probe_core::FormField {
+            name: "k".into(),
+            value: "v".into(),
+            disabled: false,
+        }]),
+        None,
+        true,
+    )
+    .unwrap();
+    loaded
+        .update_request(
+            "items/0",
+            &RequestUpdate {
+                body: FieldPatch::Set(RequestBody::Variants(promoted_variants)),
+                body_variant_origins: Some(probe_core::VariantOrigins::FromVariants(vec![
+                    Some(0),
+                    None,
+                ])),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap();
+    let promoted_yaml = fs::read_to_string(&path).unwrap();
+    assert!(promoted_yaml.contains("x-single-extra: keep-single"));
+    assert!(promoted_yaml.contains("title: Form"));
+
+    // Rename + reorder + change body type on multi while keeping unprojected Future variant.
+    let mut variants = match loaded
+        .workspace()
+        .request(loaded.request_key("items/1").unwrap())
+        .unwrap()
+        .http_body()
+        .unwrap()
+    {
+        RequestBody::Variants(variants) => variants.clone(),
+        _ => unreachable!(),
+    };
+    probe_core::rename_variant_entry(&mut variants, 0, "JSON Renamed").unwrap();
+    variants[0].body = Body::File(vec![probe_core::FileReference {
+        file_path: "./payload.bin".into(),
+        content_type: "application/octet-stream".into(),
+        selected: true,
+    }]);
+    probe_core::reorder_variant_entry(&mut variants, 1, 0).unwrap();
+    loaded
+        .update_request(
+            "items/1",
+            &RequestUpdate {
+                body: FieldPatch::Set(RequestBody::Variants(variants)),
+                body_variant_origins: Some(probe_core::VariantOrigins::FromVariants(vec![
+                    Some(1),
+                    Some(0),
+                ])),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(&saved).unwrap();
+    let multi_body = parsed["items"][1]["http"]["body"].as_sequence().unwrap();
+    assert_eq!(multi_body.len(), 3);
+    assert_eq!(multi_body[0]["title"], "Text");
+    assert_eq!(multi_body[0]["x-variant-b"], "keep-b");
+    assert_eq!(multi_body[0]["body"]["x-body-b"], "keep-body-b");
+    assert_eq!(multi_body[1]["title"], "Future");
+    assert_eq!(multi_body[1]["body"]["type"], "future-kind");
+    assert_eq!(multi_body[1]["body"]["data"], "keep-future");
+    assert_eq!(multi_body[2]["title"], "JSON Renamed");
+    assert_eq!(multi_body[2]["x-variant-a"], "keep-a");
+    assert_eq!(multi_body[2]["body"]["x-body-a"], "keep-body-a");
+    assert_eq!(multi_body[2]["body"]["type"], "file");
+
+    // A collapse cannot silently discard a sibling the editor could not display.
+    let collapsed_body = loaded
+        .workspace()
+        .request(loaded.request_key("items/1").unwrap())
+        .unwrap()
+        .selected_http_body()
+        .unwrap()
+        .unwrap()
+        .clone();
+    let error = loaded
+        .update_request(
+            "items/1",
+            &RequestUpdate {
+                body: FieldPatch::Set(RequestBody::Single(collapsed_body)),
+                body_variant_origins: Some(probe_core::VariantOrigins::CollapsedFrom(Some(1))),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("unsupported body variants"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+
+    let mut loaded = load_workspace(&path).unwrap();
+    let RequestBody::Variants(variants) = loaded
+        .workspace()
+        .request(loaded.request_key("items/0").unwrap())
+        .unwrap()
+        .http_body()
+        .unwrap()
+    else {
+        panic!("promoted variants should reload");
+    };
+    let original_body = variants[0].body.clone();
+    loaded
+        .update_request(
+            "items/0",
+            &RequestUpdate {
+                body: FieldPatch::Set(RequestBody::Single(original_body)),
+                body_variant_origins: Some(probe_core::VariantOrigins::CollapsedFrom(Some(0))),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap();
+    let collapsed: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(collapsed["items"][0]["http"]["body"]["type"], "json");
+    assert_eq!(
+        collapsed["items"][0]["http"]["body"]["x-single-extra"],
+        "keep-single"
+    );
+}
+
+#[test]
+fn creating_body_variants_refuses_to_replace_unsupported_selected_bodies() {
+    let path = temporary_path("http-variant-unsupported-selected.yml");
+    let source = concat!(
+        "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+        "  - info: { name: OpaqueSingle, type: http }\n    http:\n      method: POST\n",
+        "      url: https://example.com/single\n",
+        "      body: { type: future-kind, data: preserve }\n",
+        "  - info: { name: OpaqueSelected, type: http }\n    http:\n      method: POST\n",
+        "      url: https://example.com/variants\n      body:\n",
+        "        - title: Future\n          selected: true\n",
+        "          body: { type: future-kind, data: preserve }\n",
+    );
+    fs::write(&path, source).unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let update = RequestUpdate {
+        body: FieldPatch::Set(RequestBody::Variants(vec![probe_core::BodyVariant {
+            title: "Supported".into(),
+            selected: true,
+            body: Body::Raw(probe_core::RawBody {
+                kind: probe_core::RawBodyKind::Text,
+                data: "new body".into(),
+            }),
+        }])),
+        body_variant_origins: Some(probe_core::VariantOrigins::FromVariants(vec![None])),
+        ..RequestUpdate::default()
+    };
+    for selector in ["items/0", "items/1"] {
+        let save = loaded
+            .prepare_request_save(selector, update.clone())
+            .unwrap();
+        let error = save.execute().unwrap_err();
+        assert!(error.to_string().contains("unsupported"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        let error = loaded.update_request(selector, &update).unwrap_err();
+        assert!(error.to_string().contains("unsupported"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[test]
+fn graphql_variant_structural_edits_preserve_unknown_yaml_and_clear_optional_fields() {
+    let path = temporary_path("graphql-variant-structural.yml");
+    fs::write(
+        &path,
+        concat!(
+            "opencollection: 1.0.0\ninfo: { name: GraphQL Variants }\nbundled: true\nitems:\n",
+            "  - info: { name: Viewer, type: graphql }\n    graphql:\n      method: POST\n",
+            "      url: https://example.com/graphql\n      body:\n",
+            "        - title: One\n          selected: true\n          x-gql-v1: keep-v1\n",
+            "          body:\n            query: 'query One { one }'\n",
+            "            variables: '{\"id\":1}'\n            operationName: One\n",
+            "            x-gql-b1: keep-b1\n",
+            "        - title: Two\n          x-gql-v2: keep-v2\n",
+            "          body:\n            query: 'query Two { two }'\n",
+            "            x-gql-b2: keep-b2\n",
+        ),
+    )
+    .unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let mut variants = match loaded
+        .workspace()
+        .request(loaded.request_key("items/0").unwrap())
+        .unwrap()
+        .graphql()
+        .unwrap()
+    {
+        probe_core::GraphqlBody::Variants(variants) => variants.clone(),
+        _ => unreachable!(),
+    };
+    probe_core::rename_variant_entry(&mut variants, 0, "Primary").unwrap();
+    variants[0].body.variables = None;
+    variants[0].body.operation_name = None;
+    probe_core::reorder_variant_entry(&mut variants, 1, 0).unwrap();
+    probe_core::select_variant_entry(&mut variants, 0).unwrap();
+    loaded
+        .update_request(
+            "items/0",
+            &RequestUpdate {
+                graphql_body: FieldPatch::Set(probe_core::GraphqlBody::Variants(variants)),
+                graphql_variant_origins: Some(probe_core::VariantOrigins::FromVariants(vec![
+                    Some(1),
+                    Some(0),
+                ])),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap();
+    let saved: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let body = saved["items"][0]["graphql"]["body"].as_sequence().unwrap();
+    assert_eq!(body[0]["title"], "Two");
+    assert_eq!(body[0]["selected"], true);
+    assert_eq!(body[0]["x-gql-v2"], "keep-v2");
+    assert_eq!(body[0]["body"]["x-gql-b2"], "keep-b2");
+    assert_eq!(body[1]["title"], "Primary");
+    assert_eq!(body[1]["selected"], false);
+    assert_eq!(body[1]["x-gql-v1"], "keep-v1");
+    assert_eq!(body[1]["body"]["x-gql-b1"], "keep-b1");
+    assert!(body[1]["body"].get("variables").is_none());
+    assert!(body[1]["body"].get("operationName").is_none());
+
+    // Collapse to selected variant ("Two", projected index 0).
+    let kept = loaded
+        .workspace()
+        .request(loaded.request_key("items/0").unwrap())
+        .unwrap()
+        .selected_graphql()
+        .unwrap()
+        .unwrap()
+        .clone();
+    loaded
+        .update_request(
+            "items/0",
+            &RequestUpdate {
+                graphql_body: FieldPatch::Set(probe_core::GraphqlBody::Single(kept)),
+                graphql_variant_origins: Some(probe_core::VariantOrigins::CollapsedFrom(Some(0))),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap();
+    let collapsed: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        collapsed["items"][0]["graphql"]["body"]["x-gql-b2"],
+        "keep-b2"
+    );
+    assert_eq!(
+        collapsed["items"][0]["graphql"]["body"]["query"],
+        "query Two { two }"
+    );
+}
+
+#[test]
+fn invalid_imported_variant_selections_load_and_allow_unrelated_updates_without_rewriting() {
+    let path = temporary_path("invalid-variant-selection.yml");
+    let source = concat!(
+        "opencollection: 1.0.0\ninfo: { name: Invalid }\nbundled: true\nitems:\n",
+        "  - info: { name: Empty, type: http }\n    http:\n      method: POST\n",
+        "      url: https://example.com/empty\n      body: []\n",
+        "  - info: { name: NoneSelected, type: graphql }\n    graphql:\n      method: POST\n",
+        "      url: https://example.com/none\n      body:\n",
+        "        - title: One\n          body: { query: 'query { one }' }\n",
+        "        - title: Two\n          body: { query: 'query { two }' }\n",
+        "  - info: { name: MultiSelected, type: graphql }\n    graphql:\n      method: POST\n",
+        "      url: https://example.com/multi\n      body:\n",
+        "        - title: One\n          selected: true\n          body: { query: 'query { one }' }\n",
+        "        - title: Two\n          selected: true\n          body: { query: 'query { two }' }\n",
+    );
+    fs::write(&path, source).unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    assert_eq!(
+        loaded
+            .workspace()
+            .request(loaded.request_key("items/0").unwrap())
+            .unwrap()
+            .http_variant_selection(),
+        Some(probe_core::VariantSelectionState::Empty)
+    );
+    assert_eq!(
+        loaded
+            .workspace()
+            .request(loaded.request_key("items/1").unwrap())
+            .unwrap()
+            .graphql_variant_selection(),
+        Some(probe_core::VariantSelectionState::NoneSelected)
+    );
+    assert_eq!(
+        loaded
+            .workspace()
+            .request(loaded.request_key("items/2").unwrap())
+            .unwrap()
+            .graphql_variant_selection(),
+        Some(probe_core::VariantSelectionState::MultipleSelected(2))
+    );
+    // Loading must not touch the file.
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+
+    // Updating an unrelated field via RequestUpdate::between preserves broken variants verbatim.
+    let base = loaded
+        .workspace()
+        .request(loaded.request_key("items/2").unwrap())
+        .unwrap()
+        .clone();
+    let mut updated = base.clone();
+    updated.url = Some("https://example.com/multi-updated".into());
+    let patch = probe_core::RequestUpdate::between(Some(&base), &updated).unwrap();
+    loaded.update_request("items/2", &patch).unwrap();
+    let saved: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let body = saved["items"][2]["graphql"]["body"].as_sequence().unwrap();
+    assert_eq!(body.len(), 2);
+    assert_eq!(body[0]["selected"], true);
+    assert_eq!(body[1]["selected"], true);
+}
+
+#[test]
 fn locator_lookup_preserves_traversal_and_rejects_foreign_and_detached_keys() {
     for fixture_name in ["phase1-bundled.yml", "breadcrumbs.yml", "unbundled"] {
         let older = load_workspace(fixture(fixture_name)).unwrap();

@@ -102,6 +102,7 @@ pub(crate) enum Command {
         selector: String,
         environment: Option<String>,
         variables: Vec<(String, String)>,
+        variant: Option<crate::variant::VariantTarget>,
         output: Option<PathBuf>,
         strict_variables: bool,
         dry_run: bool,
@@ -113,6 +114,11 @@ pub(crate) enum Command {
         stdin_format: Option<WebSocketInputFormat>,
         timeout: Option<u64>,
         max_messages: Option<u64>,
+    },
+    Variant {
+        input: WorkspaceInput,
+        selector: String,
+        action: crate::variant::VariantAction,
     },
     Set {
         input: WorkspaceInput,
@@ -208,6 +214,7 @@ pub(crate) fn parse(args: Vec<String>) -> Result<Command, CliError> {
         ("request", "get") => parse_get(parser),
         ("request", "variables") => parse_variables(parser),
         ("request", "run") => parse_run(parser),
+        ("request", "variant") => parse_request_variant(parser),
         ("request", "set") => parse_request_set(parser),
         ("request", "create") => parse_request_create(parser),
         ("request", "import") => parse_curl_import(parser),
@@ -355,6 +362,7 @@ fn parse_variables(mut parser: Parser) -> Result<Command, CliError> {
 
 struct RunOptions {
     environment: Option<String>,
+    variant: Option<crate::variant::VariantTarget>,
     output: Option<PathBuf>,
     variables: Vec<(String, String)>,
     strict_variables: bool,
@@ -374,6 +382,7 @@ fn parse_run(mut parser: Parser) -> Result<Command, CliError> {
     let mut binary_position = 0;
     let mut options = RunOptions {
         environment: None,
+        variant: None,
         output: None,
         variables: Vec::new(),
         strict_variables: false,
@@ -390,6 +399,8 @@ fn parse_run(mut parser: Parser) -> Result<Command, CliError> {
     while let Some(argument) = parser.bump() {
         match argument.as_str() {
             "--environment" => parser.once(&mut options.environment, "--environment")?,
+            "--variant" => set_variant_title(&mut options.variant, &mut parser)?,
+            "--variant-index" => set_variant_index(&mut options.variant, &mut parser)?,
             "--output" => parser.once_path(&mut options.output, "--output")?,
             "--var" => options.variables.push(parser.variable()?),
             "--strict-variables" => {
@@ -483,6 +494,7 @@ fn parse_run(mut parser: Parser) -> Result<Command, CliError> {
         selector,
         environment: options.environment,
         variables: options.variables,
+        variant: options.variant,
         output: options.output,
         strict_variables: options.strict_variables,
         dry_run: options.dry_run,
@@ -513,6 +525,180 @@ fn positive_option(
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| CliError::invalid_arguments(format!("{name} requires a positive integer")))
+}
+
+fn set_variant_title(
+    slot: &mut Option<crate::variant::VariantTarget>,
+    parser: &mut Parser,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::invalid_arguments(
+            "--variant and --variant-index may only be specified once and cannot be combined",
+        ));
+    }
+    *slot = Some(crate::variant::VariantTarget::Title(
+        parser.value("--variant")?,
+    ));
+    Ok(())
+}
+
+fn set_variant_index(
+    slot: &mut Option<crate::variant::VariantTarget>,
+    parser: &mut Parser,
+) -> Result<(), CliError> {
+    if slot.is_some() {
+        return Err(CliError::invalid_arguments(
+            "--variant and --variant-index may only be specified once and cannot be combined",
+        ));
+    }
+    let index = parser
+        .value("--variant-index")?
+        .parse::<usize>()
+        .map_err(|_| {
+            CliError::invalid_arguments("--variant-index requires a non-negative integer")
+        })?;
+    *slot = Some(crate::variant::VariantTarget::Index(index));
+    Ok(())
+}
+
+fn parse_request_variant(mut parser: Parser) -> Result<Command, CliError> {
+    let subcommand = parser.command_word()?;
+    let mut positionals = Vec::new();
+    let mut target = None;
+    let mut title = None;
+    let mut existing_title = None;
+    let mut index = None;
+    let mut select = false;
+    let mut body = None;
+    let mut graphql_query = None;
+    let mut graphql_variables = None;
+    let mut graphql_operation_name = None;
+    let mut graphql_extensions = None;
+    while let Some(argument) = parser.bump() {
+        match (subcommand.as_str(), argument.as_str()) {
+            ("create", "--title") | ("rename", "--title") | ("duplicate", "--title") => {
+                parser.once(&mut title, "--title")?;
+            }
+            ("create", "--existing-title") => {
+                parser.once(&mut existing_title, "--existing-title")?;
+            }
+            ("create", "--index") | ("reorder", "--index") => {
+                parser.once_index(&mut index)?;
+            }
+            ("create", "--select") | ("duplicate", "--select") => {
+                parser.flag(&mut select, "--select")?;
+            }
+            ("create", "--body") => parser.once(&mut body, "--body")?,
+            ("create", "--graphql-query") => parser.once(&mut graphql_query, "--graphql-query")?,
+            ("create", "--graphql-variables") => {
+                parser.once(&mut graphql_variables, "--graphql-variables")?;
+            }
+            ("create", "--graphql-operation-name") => {
+                parser.once(&mut graphql_operation_name, "--graphql-operation-name")?;
+            }
+            ("create", "--graphql-extensions") => {
+                parser.once(&mut graphql_extensions, "--graphql-extensions")?;
+            }
+            (
+                "rename" | "duplicate" | "select" | "reorder" | "delete" | "collapse",
+                "--variant",
+            ) => set_variant_title(&mut target, &mut parser)?,
+            (
+                "rename" | "duplicate" | "select" | "reorder" | "delete" | "collapse",
+                "--variant-index",
+            ) => set_variant_index(&mut target, &mut parser)?,
+            (_, other) => push_positional(&mut positionals, other, 2)?,
+        }
+    }
+    let (path, selector) = two_paths(&positionals)?;
+    let require_target = |target: Option<crate::variant::VariantTarget>| {
+        target.ok_or_else(|| {
+            CliError::invalid_arguments("variant operation requires --variant or --variant-index")
+        })
+    };
+    let action = match subcommand.as_str() {
+        "list" => crate::variant::VariantAction::List,
+        "create" => {
+            let title = title
+                .ok_or_else(|| CliError::invalid_arguments("variant create requires --title"))?;
+            let http_body = match body.as_deref() {
+                None => None,
+                Some(source) => match parse_http_body(source)? {
+                    HttpBodyWrite::Clear => {
+                        return Err(CliError::invalid_arguments(
+                            "variant --body must be a JSON object",
+                        ));
+                    }
+                    HttpBodyWrite::Content(body) => Some(body),
+                },
+            };
+            let graphql_requested = graphql_query.is_some()
+                || graphql_variables.is_some()
+                || graphql_operation_name.is_some()
+                || graphql_extensions.is_some();
+            let graphql_update = if graphql_requested {
+                Some(Box::new(GraphqlUpdate {
+                    query: graphql_query.map(FieldPatch::Set).unwrap_or_default(),
+                    variables: graphql_variables
+                        .as_deref()
+                        .map(|source| parse_graphql_object(source, "variables"))
+                        .transpose()?
+                        .map(FieldPatch::from_optional)
+                        .unwrap_or_default(),
+                    operation_name: graphql_operation_name
+                        .as_deref()
+                        .map(|source| parse_graphql_string(source, "operation name"))
+                        .transpose()?
+                        .map(FieldPatch::from_optional)
+                        .unwrap_or_default(),
+                    extensions: graphql_extensions
+                        .as_deref()
+                        .map(|source| parse_graphql_object(source, "extensions"))
+                        .transpose()?
+                        .map(FieldPatch::from_optional)
+                        .unwrap_or_default(),
+                }))
+            } else {
+                None
+            };
+            crate::variant::VariantAction::Create {
+                title,
+                http_body,
+                graphql_update,
+                existing_title,
+                index,
+                select,
+            }
+        }
+        "rename" => crate::variant::VariantAction::Rename {
+            target: require_target(target)?,
+            title: title
+                .ok_or_else(|| CliError::invalid_arguments("variant rename requires --title"))?,
+        },
+        "duplicate" => crate::variant::VariantAction::Duplicate {
+            target: require_target(target)?,
+            title,
+            select,
+        },
+        "select" => crate::variant::VariantAction::Select {
+            target: require_target(target)?,
+        },
+        "reorder" => crate::variant::VariantAction::Reorder {
+            target: require_target(target)?,
+            index: index
+                .ok_or_else(|| CliError::invalid_arguments("variant reorder requires --index"))?,
+        },
+        "delete" => crate::variant::VariantAction::Delete {
+            target: require_target(target)?,
+        },
+        "collapse" => crate::variant::VariantAction::Collapse { target },
+        _ => return Err(invalid_command()),
+    };
+    Ok(Command::Variant {
+        input: input(&path),
+        selector,
+        action,
+    })
 }
 
 fn parse_request_set(mut parser: Parser) -> Result<Command, CliError> {
@@ -1444,6 +1630,11 @@ fn is_known_option(argument: &str) -> bool {
             | "--workspace"
             | "--allow-partial"
             | "--var"
+            | "--variant"
+            | "--variant-index"
+            | "--title"
+            | "--existing-title"
+            | "--select"
             | "--strict-variables"
             | "--show-headers"
             | "--headers"

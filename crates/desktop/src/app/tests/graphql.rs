@@ -381,3 +381,471 @@ fn closing_graphql_tab_resets_unavailable_editor_section(cx: &mut TestAppContext
 
     fs::remove_file(fixture).unwrap();
 }
+
+#[gpui_kit::test]
+fn desktop_body_variants_preserve_edits_save_unknown_yaml_and_handle_invalid_selection(
+    cx: &mut TestAppContext,
+) {
+    cx.update(Theme::init);
+    cx.update(bind_platform_hotkeys);
+    let window = cx.open_window(size(px(1100.0), px(720.0)), |window, cx| {
+        ProbeApp::new(window, cx)
+    });
+    let fixture = writable_bundled_fixture("desktop-body-variants");
+    fs::write(
+        &fixture,
+        concat!(
+            "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+            "  - info: { name: HttpReq, type: http }\n    http:\n      method: POST\n",
+            "      url: https://example.com/http\n      body:\n",
+            "        type: json\n        data: '{\"orig\":1}'\n        x-single: keep\n",
+            "  - info: { name: GraphqlReq, type: graphql }\n    graphql:\n      method: POST\n",
+            "      url: https://example.com/graphql\n      body:\n",
+            "        - title: One\n          selected: true\n          body: { query: 'query One { one }' }\n",
+            "        - title: Two\n          selected: true\n          body: { query: 'query Two { two }' }\n",
+        ),
+    )
+    .unwrap();
+    let workspace = probe_opencollection::load_workspace(&fixture).unwrap();
+    let (http_key, graphql_key) = window
+        .update(cx, |view, _, cx| {
+            view.session_store = None;
+            let http = workspace.requests()[0].key();
+            let gql = workspace.requests()[1].key();
+            view.set_workspace(fixture.clone(), workspace);
+            view.select_request(http, cx);
+            view.request_editor.set_section(http, EditorSection::Body);
+            cx.notify();
+            (http, gql)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Single-body HTTP request keeps the Add Variant button visible and no variant selector.
+    {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        assert!(visual.debug_bounds("body-variant-add-first").is_some());
+        assert!(
+            visual
+                .debug_bounds("body-variant-selector-trigger")
+                .is_none()
+        );
+    }
+
+    // Create first variant through dialog, preserving original single body as "JSON".
+    window
+        .update(cx, |view, window, cx| {
+            view.open_create_variant_dialog(http_key, window, cx);
+            view.variant_dialog.as_mut().unwrap().title = "Payload Text".into();
+            view.submit_variant_dialog(window, cx);
+            view.change_body_kind(http_key, BodyEditorKind::Text, cx);
+            view.edit_request(
+                http_key,
+                |request| {
+                    *crate::request_editor::raw_body_mut(request).unwrap() = "unsaved-text".into();
+                },
+                cx,
+            );
+            // Switch back to preserved variant 0 and verify unsaved edit in variant 1 survives.
+            view.select_body_variant(http_key, 0, cx);
+            view.select_body_variant(http_key, 1, cx);
+            view.save_active_editor(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Reload and verify order, titles, body types, content, and unknown YAML survived.
+    let saved = fs::read_to_string(&fixture).unwrap();
+    assert!(saved.contains("x-single: keep"));
+    let reloaded = probe_opencollection::load_workspace(&fixture).unwrap();
+    let http_req = reloaded
+        .workspace()
+        .request(reloaded.request_key("items/0").unwrap())
+        .unwrap();
+    let probe_core::RequestBody::Variants(variants) = http_req.http_body().unwrap() else {
+        panic!("expected variants after reload");
+    };
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0].title, "JSON");
+    assert!(!variants[0].selected);
+    assert_eq!(variants[1].title, "Payload Text");
+    assert!(variants[1].selected);
+    assert_eq!(
+        http_req.selected_http_body().unwrap(),
+        Some(&probe_core::Body::Raw(probe_core::RawBody {
+            kind: probe_core::RawBodyKind::Text,
+            data: "unsaved-text".into(),
+        }))
+    );
+
+    {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let selector = visual
+            .debug_bounds("body-variant-selector-trigger")
+            .unwrap();
+        visual.simulate_click(selector.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds("body-variant-selector-item-1")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("body-variant-selector-action-0")
+                .is_none()
+        );
+    }
+    cx.simulate_keystrokes(window.into(), "escape");
+    cx.run_until_parked();
+    {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        assert!(visual.debug_bounds("body-variant-add-first").is_none());
+        let actions = visual.debug_bounds("body-variant-actions-trigger").unwrap();
+        visual.simulate_click(actions.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            visual
+                .debug_bounds("body-variant-selector-item-1")
+                .is_none()
+        );
+        let add = visual
+            .debug_bounds("body-variant-actions-action-0")
+            .unwrap();
+        visual.simulate_click(add.center(), Modifiers::default());
+        visual.run_until_parked();
+    }
+    window
+        .update(cx, |view, window, cx| {
+            assert!(matches!(
+                view.variant_dialog.as_ref().map(|dialog| &dialog.mode),
+                Some(crate::app::dialogs::VariantDialogMode::Create { .. })
+            ));
+            view.close_variant_dialog(window, cx);
+            view.request_delete_body_variant(http_key, 1, window, cx);
+            view.submit_application_dialog_destructive(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        assert!(
+            visual
+                .debug_bounds("body-variant-selector-trigger")
+                .is_none()
+        );
+        assert!(visual.debug_bounds("body-variant-name").is_some());
+        assert!(
+            visual
+                .debug_bounds("body-variant-actions-trigger")
+                .is_some()
+        );
+    }
+    assert_eq!(fs::read_to_string(&fixture).unwrap(), saved);
+
+    // Invalid imported GraphQL selection renders warning banner without modifying saved YAML.
+    let before_gql = fs::read_to_string(&fixture).unwrap();
+    window
+        .update(cx, |view, _, cx| {
+            view.select_request(graphql_key, cx);
+            view.request_editor
+                .set_section(graphql_key, EditorSection::GraphqlQuery);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        assert!(
+            visual
+                .debug_bounds("body-variant-invalid-selection")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("body-variant-selector-trigger")
+                .is_some()
+        );
+    }
+    assert_eq!(fs::read_to_string(&fixture).unwrap(), before_gql);
+
+    // Selecting a variant explicitly fixes the selection and dismisses the warning banner.
+    window
+        .update(cx, |view, window, cx| {
+            view.select_body_variant(graphql_key, 1, cx);
+            view.save_active_editor(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        assert!(
+            visual
+                .debug_bounds("body-variant-invalid-selection")
+                .is_none()
+        );
+    }
+    let reloaded_after_fix = probe_opencollection::load_workspace(&fixture).unwrap();
+    let gql_req = reloaded_after_fix
+        .workspace()
+        .request(reloaded_after_fix.request_key("items/1").unwrap())
+        .unwrap();
+    assert_eq!(
+        gql_req
+            .selected_graphql()
+            .unwrap()
+            .unwrap()
+            .query
+            .as_deref(),
+        Some("query Two { two }")
+    );
+
+    fs::remove_file(fixture).unwrap();
+}
+
+#[gpui_kit::test]
+fn reordering_equal_variants_saves_their_yaml_metadata_order(cx: &mut TestAppContext) {
+    cx.update(Theme::init);
+    cx.update(bind_platform_hotkeys);
+    let window = cx.open_window(size(px(1100.0), px(720.0)), |window, cx| {
+        ProbeApp::new(window, cx)
+    });
+    let fixture = writable_bundled_fixture("desktop-equal-variants");
+    fs::write(
+        &fixture,
+        concat!(
+            "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+            "  - info: { name: GraphqlReq, type: graphql }\n    graphql:\n      method: POST\n",
+            "      url: https://example.com/graphql\n      body:\n",
+            "        - { title: Active, selected: true, body: { query: 'query { a }' } }\n",
+            "        - { title: Alternate, x-extra: first, body: { query: 'query { b }' } }\n",
+            "        - { title: Alternate, x-extra: second, body: { query: 'query { b }' } }\n",
+        ),
+    )
+    .unwrap();
+    let workspace = probe_opencollection::load_workspace(&fixture).unwrap();
+    let key = workspace.request_key("items/0").unwrap();
+    window
+        .update(cx, |view, window, cx| {
+            view.session_store = None;
+            view.set_workspace(fixture.clone(), workspace);
+            view.select_request(key, cx);
+            view.reorder_body_variant(key, 1, 2, cx);
+            assert_eq!(view.dirty_keys(), vec![key]);
+            view.save_active_editor(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let saved = fs::read_to_string(&fixture).unwrap();
+    assert!(saved.find("x-extra: second").unwrap() < saved.find("x-extra: first").unwrap());
+    window
+        .update(cx, |view, _, _| assert!(!view.request_is_dirty(key)))
+        .unwrap();
+    fs::remove_file(fixture).unwrap();
+}
+
+#[gpui_kit::test]
+fn desktop_variant_hygiene_restore_discard_reload_and_empty_recovery(cx: &mut TestAppContext) {
+    cx.update(Theme::init);
+    cx.update(bind_platform_hotkeys);
+    let window = cx.open_window(size(px(1100.0), px(720.0)), |window, cx| {
+        ProbeApp::new(window, cx)
+    });
+    let fixture = writable_bundled_fixture("desktop-variant-hygiene");
+    fs::write(
+        &fixture,
+        concat!(
+            "opencollection: 1.0.0\ninfo: { name: Hygiene }\nbundled: true\nitems:\n",
+            "  - info: { name: GqlVariants, type: graphql }\n    graphql:\n      method: POST\n",
+            "      url: https://example.com/graphql\n      body:\n",
+            "        - title: One\n          selected: true\n          body:\n            query: 'query One { one }'\n            variables: '{\"a\":1}'\n",
+            "        - title: Two\n          body:\n            query: 'query Two { two }'\n            variables: '{\"b\":2}'\n",
+            "  - info: { name: EmptyHttp, type: http }\n    http:\n      method: POST\n",
+            "      url: https://example.com/empty\n      body: []\n",
+        ),
+    )
+    .unwrap();
+    let workspace = probe_opencollection::load_workspace(&fixture).unwrap();
+
+    // 1. Session restore initializes active_variant_id without calling select_request,
+    //    and incomplete GraphQL variables JSON survives switching variants and back.
+    let gql_key = window
+        .update(cx, |view, _, cx| {
+            view.session_store = None;
+            let gql = workspace.request_key("items/0").unwrap();
+            let ws_state = crate::session::WorkspaceSessionState {
+                ordered_tabs: Some(vec![crate::session::TabLocator::Request(
+                    "items/0".to_owned(),
+                )]),
+                active_open_tab: Some(crate::session::TabLocator::Request("items/0".to_owned())),
+                ..Default::default()
+            };
+            view.session.workspaces.insert(fixture.clone(), ws_state);
+            view.set_workspace(fixture.clone(), workspace);
+            view.restore_shell_state(cx);
+            assert!(view.request_editor.active_variant_id(gql).is_some());
+            view.request_editor
+                .set_section(gql, EditorSection::GraphqlVariables);
+            cx.notify();
+            gql
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let vars_editor = window
+        .update(cx, |view, window, cx| {
+            let editor = view
+                .request_editor
+                .editor(gql_key, "graphql-variables")
+                .editor(cx);
+            editor.update(cx, |e, cx| e.focus(window, cx));
+            editor
+        })
+        .unwrap();
+    cx.simulate_input(window.into(), "{incomplete");
+    cx.run_until_parked();
+    let typed = vars_editor.read_with(cx, |e, _| e.value());
+    assert!(typed.contains("{incomplete"));
+    window
+        .update(cx, |view, _, cx| {
+            view.select_body_variant(gql_key, 1, cx);
+            view.select_body_variant(gql_key, 0, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let restored = window
+        .update(cx, |view, _, cx| {
+            view.request_editor
+                .editor(gql_key, "graphql-variables")
+                .editor(cx)
+                .read(cx)
+                .value()
+        })
+        .unwrap();
+    assert_eq!(restored, typed);
+
+    // 2. Discard resets variant_tracks, origins, and editors back to saved baseline.
+    window
+        .update(cx, |view, _, cx| {
+            let req = view
+                .loaded_workspace
+                .as_mut()
+                .unwrap()
+                .request_mut(gql_key)
+                .unwrap();
+            view.request_editor
+                .reorder_body_variant(gql_key, req, 1, 0)
+                .unwrap();
+            view.discard_dirty_requests(&[gql_key]);
+            let saved = view.persistence.saved_request(gql_key).unwrap().clone();
+            let update = probe_core::RequestUpdate {
+                graphql_body: probe_core::FieldPatch::Set(saved.graphql().unwrap().clone()),
+                ..Default::default()
+            };
+            let (_, origins) = view
+                .request_editor
+                .variant_origins_for_update(gql_key, &update);
+            assert_eq!(
+                origins,
+                Some(probe_core::VariantOrigins::FromVariants(vec![
+                    Some(0),
+                    Some(1),
+                ]))
+            );
+            cx.notify();
+        })
+        .unwrap();
+
+    // 3. Reload remaps confirmation dialogs on unchanged body and dismisses on body change.
+    window
+        .update(cx, |view, window, cx| {
+            view.open_create_variant_dialog(gql_key, window, cx);
+            assert!(view.variant_dialog.is_some());
+            view.show_application_dialog(
+                ApplicationDialog::DeleteBodyVariant {
+                    key: gql_key,
+                    index: 0,
+                    title: "One".into(),
+                    detail: "test".into(),
+                },
+                window,
+                cx,
+            );
+            // Opening an ApplicationDialog must close VariantDialog rather than stacking.
+            assert!(view.variant_dialog.is_none());
+            view.enqueue_application_dialog(ApplicationDialog::CollapseBodyVariants {
+                key: gql_key,
+                detail: "test".into(),
+            });
+            let fresh = probe_opencollection::load_workspace(&fixture).unwrap();
+            let expected_new = fresh.request_key("items/0").unwrap();
+            view.apply_reconciled_workspace(reconciled_workspace(fresh), cx);
+            assert!(matches!(
+                view.application_dialog,
+                Some(ApplicationDialog::DeleteBodyVariant { key, .. }) if key == expected_new
+            ));
+            assert!(matches!(
+                view.pending_application_dialogs.front(),
+                Some(ApplicationDialog::CollapseBodyVariants { key, .. }) if *key == expected_new
+            ));
+
+            // Changed variant structure dismisses stale confirmation dialogs.
+            let mut changed = probe_opencollection::load_workspace(&fixture).unwrap();
+            let new_key = changed.request_key("items/0").unwrap();
+            changed.request_mut(new_key).unwrap().kind = probe_core::RequestKind::Graphql {
+                body: Some(probe_core::GraphqlBody::Single(
+                    probe_core::GraphqlOperation::default(),
+                )),
+            };
+            view.apply_reconciled_workspace(reconciled_workspace(changed), cx);
+            assert!(view.application_dialog.is_none());
+            assert!(view.pending_application_dialogs.is_empty());
+        })
+        .unwrap();
+
+    // 4. Empty variant list (`body: []`) can be recovered via the Create Variant dialog.
+    window
+        .update(cx, |view, _, cx| {
+            let empty_key = view
+                .loaded_workspace
+                .as_ref()
+                .unwrap()
+                .request_key("items/1")
+                .unwrap();
+            view.select_request(empty_key, cx);
+            view.request_editor
+                .set_section(empty_key, EditorSection::Body);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let add = visual.debug_bounds("body-variant-add-first").unwrap();
+        visual.simulate_click(add.center(), Modifiers::default());
+        visual.run_until_parked();
+    }
+    window
+        .update(cx, |view, window, cx| {
+            assert!(view.variant_dialog.is_some());
+            view.variant_dialog.as_mut().unwrap().title = "First".into();
+            view.submit_variant_dialog(window, cx);
+            view.save_active_editor(window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let reloaded = probe_opencollection::load_workspace(&fixture).unwrap();
+    let empty_req = reloaded
+        .workspace()
+        .request(reloaded.request_key("items/1").unwrap())
+        .unwrap();
+    let probe_core::RequestBody::Variants(recovered) = empty_req.http_body().unwrap() else {
+        panic!("expected recovered HTTP variants");
+    };
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].title, "First");
+    assert!(recovered[0].selected);
+
+    fs::remove_file(fixture).unwrap();
+}

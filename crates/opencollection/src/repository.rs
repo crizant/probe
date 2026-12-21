@@ -1633,6 +1633,7 @@ pub(crate) fn apply_request_update(
         || !update.body.is_unchanged()
         || !update.body_content.is_unchanged()
         || !update.authentication.is_unchanged()
+        || !update.graphql_body.is_unchanged()
         || update.graphql.as_ref().is_some_and(|graphql| {
             // Empty patches still need protocol validation on non-GraphQL requests.
             !graphql.is_empty() || protocol != RequestProtocol::Graphql
@@ -1669,7 +1670,13 @@ pub(crate) fn apply_request_update(
                 ));
             }
             FieldPatch::Set(body) => {
-                set_optional_merged(details, "body", Some(request_body_value(body)));
+                let merged = merge_http_body_patch(
+                    details.get("body"),
+                    body,
+                    update.body_variant_origins.as_ref(),
+                )
+                .map_err(SaveError::Protocol)?;
+                details.insert(string_key("body"), merged);
             }
             FieldPatch::Clear => set_optional_merged(details, "body", None),
         }
@@ -1689,6 +1696,23 @@ pub(crate) fn apply_request_update(
             &update.authentication,
             authentication_value,
         );
+        match &update.graphql_body {
+            FieldPatch::Unchanged => {}
+            _ if protocol != RequestProtocol::Graphql => {
+                return Err(SaveError::Protocol(
+                    probe_core::RequestProtocolError::NotGraphql,
+                ));
+            }
+            FieldPatch::Set(body) => {
+                let merged = merge_graphql_body_patch(
+                    details.get("body"),
+                    body,
+                    update.graphql_variant_origins.as_ref(),
+                );
+                details.insert(string_key("body"), merged);
+            }
+            FieldPatch::Clear => set_optional(details, "body", None),
+        }
         if let Some(graphql) = &update.graphql {
             if protocol != RequestProtocol::Graphql {
                 return Err(SaveError::Protocol(

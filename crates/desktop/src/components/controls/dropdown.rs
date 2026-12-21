@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone)]
 struct DropdownAction {
     label: String,
+    disabled: bool,
     on_activate: DropdownActionHandler,
 }
 
@@ -18,6 +19,7 @@ struct DropdownController {
     parent: EntityId,
     trigger_focus: FocusHandle,
     selected_index: usize,
+    enabled_mask: Rc<[bool]>,
 }
 
 impl DropdownController {
@@ -33,7 +35,8 @@ impl DropdownController {
         self.state.update(cx, |state, cx| {
             state.open = open;
             if open {
-                state.highlighted = self.selected_index;
+                state.highlighted =
+                    first_enabled_index(&self.enabled_mask, self.selected_index).unwrap_or(0);
             }
             cx.notify();
         });
@@ -72,25 +75,51 @@ impl DropdownController {
         self.restore_trigger_focus(window, cx);
     }
 
-    fn move_highlight(&self, delta: i32, len: usize, cx: &mut App) {
-        if len == 0 {
+    fn move_highlight(&self, delta: i32, cx: &mut App) {
+        let next = next_enabled_index(&self.enabled_mask, self.highlighted(cx), delta);
+        let Some(next) = next else {
             return;
-        }
+        };
         self.state.update(cx, |state, cx| {
-            let next = state.highlighted as i32 + delta;
-            state.highlighted = next.rem_euclid(len as i32) as usize;
+            state.highlighted = next;
             cx.notify();
         });
         self.repaint(cx);
     }
 
     fn set_highlight(&self, index: usize, cx: &mut App) {
+        if !self.enabled_mask.get(index).copied().unwrap_or(false) {
+            return;
+        }
         self.state.update(cx, |state, cx| {
             state.highlighted = index;
             cx.notify();
         });
         self.repaint(cx);
     }
+}
+
+fn first_enabled_index(enabled: &[bool], preferred: usize) -> Option<usize> {
+    if enabled.get(preferred).copied().unwrap_or(false) {
+        return Some(preferred);
+    }
+    enabled.iter().position(|is_enabled| *is_enabled)
+}
+
+fn next_enabled_index(enabled: &[bool], current: usize, delta: i32) -> Option<usize> {
+    let len = enabled.len();
+    if len == 0 || delta == 0 {
+        return None;
+    }
+    let step = if delta > 0 { 1i32 } else { -1i32 };
+    let mut candidate = current.min(len - 1) as i32;
+    for _ in 0..len {
+        candidate = (candidate + step).rem_euclid(len as i32);
+        if enabled[candidate as usize] {
+            return Some(candidate as usize);
+        }
+    }
+    None
 }
 
 struct DropdownSelection {
@@ -134,12 +163,15 @@ fn dropdown_row(
     color: gpui_kit::Rgba,
     controller: DropdownController,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let disabled = !controller.enabled_mask[index];
     let highlight_background = theme.colors.selection.inactive_background;
     let debug_id = row_id.clone();
     div()
         .id(row_id)
         .role(Role::ListBoxOption)
-        .when(highlighted, |item| item.aria_active_descendant())
+        .when(highlighted && !disabled, |item| {
+            item.aria_active_descendant()
+        })
         .w_full()
         .h(px(theme.metrics.control_height))
         .px(px(theme.metrics.spacing_2))
@@ -149,21 +181,23 @@ fn dropdown_row(
         .overflow_hidden()
         .rounded(px(theme.metrics.radius_small))
         .text_color(color)
-        .cursor_pointer()
+        .when(!disabled, |item| item.cursor_pointer())
         .debug_selector(move || debug_id)
-        .when(highlighted, |item| {
+        .when(highlighted && !disabled, |item| {
             item.bg(highlight_background)
                 .border_1()
                 .border_color(theme.colors.borders.focused)
         })
-        .when(!highlighted, |item| {
+        .when(!highlighted || disabled, |item| {
             item.border_1().border_color(transparent_black())
         })
-        .hover(move |item| item.bg(theme.colors.surfaces.sidebar))
-        .on_hover(move |hovered, _, cx| {
-            if *hovered {
-                controller.set_highlight(index, cx);
-            }
+        .when(!disabled, |item| {
+            item.hover(move |item| item.bg(theme.colors.surfaces.sidebar))
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        controller.set_highlight(index, cx);
+                    }
+                })
         })
 }
 
@@ -223,6 +257,7 @@ struct DropdownActionItem {
     index: usize,
     action_index: usize,
     label: String,
+    disabled: bool,
     highlighted: bool,
     controller: DropdownController,
     on_activate: DropdownActionHandler,
@@ -232,26 +267,41 @@ impl RenderOnce for DropdownActionItem {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let id = self.id;
         let action_index = self.action_index;
-        dropdown_row(
+        let disabled = self.disabled;
+        let row = dropdown_row(
             self.theme,
             format!("{id}-action-{action_index}"),
             self.index,
             self.highlighted,
-            self.theme.colors.text.primary,
+            if disabled {
+                self.theme.colors.actions.disabled_foreground
+            } else {
+                self.theme.colors.text.primary
+            },
             self.controller.clone(),
-        )
-        .on_click({
-            let controller = self.controller;
-            let on_activate = self.on_activate;
-            move |_, window, cx| {
-                controller.close(cx);
-                // Actions may open dialogs; restore focus before invoking them.
-                controller.trigger_focus.focus(window, cx);
-                on_activate(window, cx);
-            }
-        })
-        .child(div().flex_none().w(px(14.0)))
-        .child(truncated_label(self.label).min_w(px(0.0)).flex_1())
+        );
+        let row = if disabled {
+            row.cursor_default()
+        } else {
+            row.on_click({
+                let controller = self.controller;
+                let on_activate = self.on_activate;
+                move |_, window, cx| {
+                    controller.close(cx);
+                    // Actions may open dialogs; restore focus before invoking them.
+                    controller.trigger_focus.focus(window, cx);
+                    on_activate(window, cx);
+                }
+            })
+        };
+        let row = row
+            .child(div().flex_none().w(px(14.0)))
+            .child(truncated_label(self.label).min_w(px(0.0)).flex_1());
+        if disabled {
+            row.a11y_disabled(true).into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 }
 
@@ -274,10 +324,12 @@ pub(crate) fn dropdown<T: Clone + Eq + 'static>(
             .map(|(value, label)| (value, label, None))
             .collect(),
         width,
+        popup_width: None,
         actions: Vec::new(),
         disabled: false,
         placeholder: "None",
         option_hints: false,
+        overflow_trigger: false,
         on_value_change: Rc::new(on_value_change),
     }
 }
@@ -298,10 +350,12 @@ pub(crate) fn dropdown_with_option_colors<T: Clone + Eq + 'static>(
         value,
         options,
         width,
+        popup_width: None,
         actions: Vec::new(),
         disabled: false,
         placeholder: "None",
         option_hints: false,
+        overflow_trigger: false,
         on_value_change: Rc::new(on_value_change),
     }
 }
@@ -314,10 +368,12 @@ pub(crate) struct ProbeDropdown<T: Clone + Eq + 'static> {
     value: Option<T>,
     options: Vec<(T, String, Option<gpui_kit::Rgba>)>,
     width: f32,
+    popup_width: Option<f32>,
     actions: Vec<DropdownAction>,
     disabled: bool,
     placeholder: &'static str,
     option_hints: bool,
+    overflow_trigger: bool,
     on_value_change: DropdownChangeHandler<T>,
 }
 
@@ -332,13 +388,33 @@ impl<T: Clone + Eq + 'static> ProbeDropdown<T> {
         self
     }
 
+    pub(crate) fn popup_width(mut self, width: f32) -> Self {
+        self.popup_width = Some(width);
+        self
+    }
+
+    pub(crate) fn overflow_trigger(mut self) -> Self {
+        self.overflow_trigger = true;
+        self
+    }
+
     pub(crate) fn with_action(
+        self,
+        label: impl Into<String>,
+        on_activate: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.with_action_disabled(label, false, on_activate)
+    }
+
+    pub(crate) fn with_action_disabled(
         mut self,
         label: impl Into<String>,
+        disabled: bool,
         on_activate: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.actions.push(DropdownAction {
             label: label.into(),
+            disabled,
             on_activate: Rc::new(on_activate),
         });
         self
@@ -376,12 +452,18 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
                     highlighted: selected_index,
                 }
             });
+        let enabled_mask: Rc<[bool]> = self
+            .options
+            .iter()
+            .map(|_| true)
+            .chain(self.actions.iter().map(|action| !action.disabled))
+            .collect();
         state.update(cx, |state, _| {
-            let item_count = self.options.len() + self.actions.len();
+            let item_count = enabled_mask.len();
             if item_count == 0 {
                 state.highlighted = 0;
-            } else if state.highlighted >= item_count {
-                state.highlighted = selected_index.min(item_count - 1);
+            } else if state.highlighted >= item_count || !enabled_mask[state.highlighted] {
+                state.highlighted = first_enabled_index(&enabled_mask, selected_index).unwrap_or(0);
             }
         });
 
@@ -402,10 +484,10 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
             parent,
             trigger_focus: trigger_focus.clone(),
             selected_index,
+            enabled_mask,
         };
 
         let option_count = self.options.len();
-        let item_count = option_count + self.actions.len();
         let on_value_change = self.on_value_change.clone();
         let selected_value = self.value;
         let options = self.options;
@@ -417,11 +499,11 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
             .key_context("Select")
             .on_action({
                 let controller = controller.clone();
-                move |_: &SelectDown, _, cx| controller.move_highlight(1, item_count, cx)
+                move |_: &SelectDown, _, cx| controller.move_highlight(1, cx)
             })
             .on_action({
                 let controller = controller.clone();
-                move |_: &SelectUp, _, cx| controller.move_highlight(-1, item_count, cx)
+                move |_: &SelectUp, _, cx| controller.move_highlight(-1, cx)
             })
             .on_action({
                 let controller = controller.clone();
@@ -433,7 +515,9 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
                     if let Some((value, _, _)) = options.get(index) {
                         on_value_change(Some(value), window, cx);
                         controller.close_and_restore_trigger(window, cx);
-                    } else if let Some(action) = actions.get(index.saturating_sub(options.len())) {
+                    } else if let Some(action) = actions.get(index.saturating_sub(options.len()))
+                        && !action.disabled
+                    {
                         controller.close(cx);
                         controller.trigger_focus.focus(window, cx);
                         (action.on_activate)(window, cx);
@@ -442,7 +526,9 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
             })
             .flex()
             .flex_col()
-            .w(px(self.width.max(160.0)))
+            .w(px(self
+                .popup_width
+                .unwrap_or_else(|| self.width.max(160.0))))
             .p(px(theme.metrics.spacing_1))
             .rounded(px(theme.metrics.radius_medium))
             .bg(theme.colors.surfaces.overlay)
@@ -470,7 +556,7 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
                         .into_any_element()
                     }),
             )
-            .when(!actions.is_empty(), |list| {
+            .when(option_count > 0 && !actions.is_empty(), |list| {
                 list.child(
                     div()
                         .my(px(theme.metrics.spacing_1))
@@ -492,6 +578,7 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
                             index,
                             action_index,
                             label: action.label,
+                            disabled: action.disabled,
                             highlighted: index == highlighted_index,
                             controller: controller.clone(),
                             on_activate: action.on_activate,
@@ -555,8 +642,17 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
                     controller.toggle_open(&list_focus, window, cx)
                 }
             })
-            .child(truncated_label(selected_label).min_w(px(0.0)).flex_1())
-            .child(chevron_icon(theme, open));
+            .when(self.overflow_trigger, |trigger| {
+                trigger
+                    .justify_center()
+                    .px(px(0.0))
+                    .child(div().text_size(px(theme.typography.body_size)).child("⋯"))
+            })
+            .when(!self.overflow_trigger, |trigger| {
+                trigger
+                    .child(truncated_label(selected_label).min_w(px(0.0)).flex_1())
+                    .child(chevron_icon(theme, open))
+            });
 
         let select_root = Select::new(format!("{id}-select"))
             .open(open && !self.disabled)
@@ -577,8 +673,30 @@ impl<T: Clone + Eq + 'static> RenderOnce for ProbeDropdown<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::dropdown_selection;
+    use super::{dropdown_selection, first_enabled_index, next_enabled_index};
     use gpui_kit::rgba;
+
+    #[test]
+    fn keyboard_highlight_skips_disabled_actions_and_wraps() {
+        // One option (enabled), two disabled actions, one enabled action.
+        let mask = [true, false, false, true];
+        assert_eq!(first_enabled_index(&mask, 0), Some(0));
+        assert_eq!(first_enabled_index(&mask, 1), Some(0));
+        assert_eq!(next_enabled_index(&mask, 0, 1), Some(3));
+        assert_eq!(next_enabled_index(&mask, 3, 1), Some(0));
+        assert_eq!(next_enabled_index(&mask, 0, -1), Some(3));
+        assert_eq!(next_enabled_index(&mask, 3, -1), Some(0));
+
+        // Empty options where the first enabled item is an action.
+        let empty_options = [false, true, false];
+        assert_eq!(first_enabled_index(&empty_options, 0), Some(1));
+        assert_eq!(next_enabled_index(&empty_options, 1, 1), Some(1));
+
+        // All disabled items produce no highlight transition.
+        let all_disabled = [false, false];
+        assert_eq!(first_enabled_index(&all_disabled, 0), None);
+        assert_eq!(next_enabled_index(&all_disabled, 0, 1), None);
+    }
 
     #[test]
     fn selected_option_resolves_index_label_and_color_together() {

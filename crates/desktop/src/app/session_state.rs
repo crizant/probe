@@ -55,6 +55,13 @@ impl ProbeApp {
                 .filter_map(|locator| locator.resolve(loaded)),
             active.as_ref().and_then(|locator| locator.resolve(loaded)),
         );
+        for tab in self.shell.open_tabs() {
+            if let crate::shell::OpenTab::Request(key) = *tab
+                && let Some(request) = loaded.workspace().request(key)
+            {
+                self.request_editor.sync_variant_tracks(key, request);
+            }
+        }
         for key in collapsed_folders {
             self.shell.collapse_folder(key);
         }

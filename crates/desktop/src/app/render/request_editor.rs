@@ -9,6 +9,7 @@ mod file;
 mod graphql;
 mod key_value;
 mod multipart;
+mod variants;
 mod websocket;
 
 use key_value::KeyValueEditorKind;
@@ -114,7 +115,7 @@ impl ProbeApp {
         let method = request.method.as_deref().unwrap_or("GET").to_uppercase();
         let websocket = request.kind.is_websocket();
         let url = url_bar_value(&request);
-        let request_dirty = self.persistence.is_dirty(key, &request);
+        let request_dirty = self.request_draft_is_dirty(key, &request);
         let folders = self
             .loaded_workspace
             .as_ref()
@@ -205,6 +206,18 @@ impl ProbeApp {
         }
 
         let section_kind = self.request_editor.section(key);
+        let section_bar = if section_kind.is_graphql() {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(theme.metrics.spacing_2))
+                .child(div().flex_1().min_w(px(0.0)).child(section_tabs))
+                .child(self.render_body_variant_toolbar(key, &request, theme, cx))
+                .into_any_element()
+        } else {
+            section_tabs.into_any_element()
+        };
         let section_scrolls = match section_kind {
             EditorSection::Body | EditorSection::Docs | EditorSection::WebSocketMessage => false,
             EditorSection::Authentication => request.authentication.is_some(),
@@ -449,7 +462,7 @@ impl ProbeApp {
                                 ))
                             }),
                     )
-                    .child(section_tabs),
+                    .child(section_bar),
             )
             .child(
                 div()

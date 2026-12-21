@@ -201,11 +201,20 @@ pub(crate) fn update(
 ) -> Result<CommandOutput, CliError> {
     let mut loaded = load(input, stdin)?;
     let mut update = update.clone();
-    let existing = loaded
+    let target_key = loaded
         .request_key(selector)
-        .and_then(|key| loaded.workspace().request(key))
-        .and_then(|request| request.metadata.description.as_ref());
-    update.description = description.resolve(existing);
+        .ok_or_else(|| CliError::request_not_found(selector))?;
+    let mut candidate = loaded
+        .workspace()
+        .request(target_key)
+        .expect("repository request key must resolve")
+        .clone();
+    update.description = description.resolve(candidate.metadata.description.as_ref());
+    // Ensure the resulting request can be rendered before mutating disk.
+    update
+        .apply(&mut candidate)
+        .map_err(CliError::request_protocol)?;
+    request_json(selector, None, &candidate).map_err(CliError::request_protocol)?;
     loaded
         .update_request(selector, &update)
         .map_err(CliError::persistence)?;
@@ -245,6 +254,7 @@ pub(crate) fn unset(
 pub(crate) struct RunOptions<'a> {
     pub(crate) environment: Option<&'a str>,
     pub(crate) variables: &'a [(String, String)],
+    pub(crate) variant: Option<&'a crate::variant::VariantTarget>,
     pub(crate) output: Option<&'a PathBuf>,
     pub(crate) strict_variables: bool,
     pub(crate) dry_run: bool,
@@ -274,6 +284,15 @@ pub(crate) fn run(
         .workspace()
         .request(key)
         .expect("repository request key must resolve");
+    let overridden = match options.variant {
+        Some(target) => Some(
+            source
+                .with_selected_body_variant(target.as_selector())
+                .map_err(CliError::request_protocol)?,
+        ),
+        None => None,
+    };
+    let source = overridden.as_ref().unwrap_or(source);
     if source.kind.is_websocket() {
         if !options.dry_run
             && (options.output.is_some() || options.show_headers || !options.assertions.is_empty())
