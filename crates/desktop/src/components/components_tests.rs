@@ -501,7 +501,7 @@ fn small_horizontal_trackpad_frames_scroll_focused_text(cx: &mut TestAppContext)
         })
         .unwrap();
     for (index, delta_x) in [-2.0_f32, -3.0, -3.0, -4.0].into_iter().enumerate() {
-        visual.simulate_event(gpui_kit::ScrollWheelEvent {
+        visual.simulate_event(gpui_kit::ScrollEvent {
             position: field.center(),
             delta: gpui_kit::ScrollDelta::Pixels(point(px(delta_x), px(0.0))),
             modifiers: Modifiers::default(),
@@ -510,6 +510,7 @@ fn small_horizontal_trackpad_frames_scroll_focused_text(cx: &mut TestAppContext)
             } else {
                 gpui_kit::TouchPhase::Moved
             },
+            source: gpui_kit::ScrollSource::Pointer,
         });
     }
     visual.run_until_parked();
@@ -525,11 +526,12 @@ fn small_horizontal_trackpad_frames_scroll_focused_text(cx: &mut TestAppContext)
     let text_before = window
         .update(cx, |_, _, cx| input.read(cx).scroll_offset().x)
         .unwrap();
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: field.center(),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(-160.0), px(-6.0))),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     visual.run_until_parked();
     window
@@ -545,7 +547,7 @@ fn small_horizontal_trackpad_frames_scroll_focused_text(cx: &mut TestAppContext)
     let text_before = window
         .update(cx, |_, _, cx| input.read(cx).scroll_offset().x)
         .unwrap();
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: field.center(),
         delta: gpui_kit::ScrollDelta::Lines(point(0.0, -1.0)),
         modifiers: Modifiers {
@@ -553,6 +555,7 @@ fn small_horizontal_trackpad_frames_scroll_focused_text(cx: &mut TestAppContext)
             ..Modifiers::default()
         },
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     visual.run_until_parked();
     window
@@ -574,7 +577,7 @@ fn small_horizontal_trackpad_frames_scroll_focused_text(cx: &mut TestAppContext)
         })
         .unwrap();
     for _ in 0..2 {
-        visual.simulate_event(gpui_kit::ScrollWheelEvent {
+        visual.simulate_event(gpui_kit::ScrollEvent {
             position: field.center(),
             delta: gpui_kit::ScrollDelta::Lines(point(0.0, -1.0)),
             modifiers: Modifiers {
@@ -582,6 +585,7 @@ fn small_horizontal_trackpad_frames_scroll_focused_text(cx: &mut TestAppContext)
                 ..Modifiers::default()
             },
             touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
         });
     }
     visual.run_until_parked();
@@ -624,11 +628,12 @@ fn horizontal_edge_blocks_vertical_drift_and_allows_immediate_reversal(cx: &mut 
             (view.input.clone(), view.list_scroll.offset().y)
         })
         .unwrap();
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: field.center(),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(-100_000.0), px(0.0))),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Started,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     let edge = window
         .update(cx, |view, _, cx| {
@@ -640,11 +645,12 @@ fn horizontal_edge_blocks_vertical_drift_and_allows_immediate_reversal(cx: &mut 
         edge < px(0.0),
         "the field should be at its horizontal edge before the drift frame, offset={edge:?}"
     );
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: field.center(),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     window
         .update(cx, |view, _, cx| {
@@ -656,11 +662,12 @@ fn horizontal_edge_blocks_vertical_drift_and_allows_immediate_reversal(cx: &mut 
             assert_eq!(input.read(cx).scroll_offset().x, edge);
         })
         .unwrap();
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: field.center(),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(40.0), px(0.0))),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     window
         .update(cx, |view, _, cx| {
@@ -685,7 +692,7 @@ fn horizontal_edge_blocks_vertical_drift_and_allows_immediate_reversal(cx: &mut 
         (gpui_kit::TouchPhase::Started, px(-100_000.0)),
         (gpui_kit::TouchPhase::Moved, px(8.0)),
     ] {
-        visual.simulate_event(gpui_kit::ScrollWheelEvent {
+        visual.simulate_event(gpui_kit::ScrollEvent {
             position: field.center(),
             delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), delta_y)),
             modifiers: Modifiers {
@@ -693,14 +700,16 @@ fn horizontal_edge_blocks_vertical_drift_and_allows_immediate_reversal(cx: &mut 
                 ..Modifiers::default()
             },
             touch_phase: phase,
+            source: gpui_kit::ScrollSource::Pointer,
         });
     }
     // Switching to a native horizontal event before layout must keep the queued Shift movement.
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: field.center(),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(4.0), px(0.0))),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Started,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     visual.run_until_parked();
     window
@@ -1786,11 +1795,12 @@ fn list_scroll_accumulates_bursts_and_retains_axis_across_remounts_and_gaps(
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     let position = visual.debug_bounds("scrollable-input").unwrap().center();
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position,
         delta: gpui_kit::ScrollDelta::Pixels(point(px(-80.0), px(-24.0))),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Started,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     window
         .update(cx, |view, window, cx| {
@@ -1823,11 +1833,12 @@ fn list_scroll_accumulates_bursts_and_retains_axis_across_remounts_and_gaps(
             px(-28.0),
         ),
     ] {
-        visual.simulate_event(gpui_kit::ScrollWheelEvent {
+        visual.simulate_event(gpui_kit::ScrollEvent {
             position,
             delta: gpui_kit::ScrollDelta::Pixels(delta),
             modifiers: Modifiers::default(),
             touch_phase: phase,
+            source: gpui_kit::ScrollSource::Pointer,
         });
         window
             .update(cx, |view, _, cx| {
@@ -1846,7 +1857,7 @@ fn list_scroll_accumulates_bursts_and_retains_axis_across_remounts_and_gaps(
         .unwrap();
     visual.run_until_parked();
     for row in 0..3 {
-        visual.simulate_event(gpui_kit::ScrollWheelEvent {
+        visual.simulate_event(gpui_kit::ScrollEvent {
             position,
             delta: gpui_kit::ScrollDelta::Pixels(if row == 0 {
                 point(px(1.0), px(-4.0))
@@ -1859,6 +1870,7 @@ fn list_scroll_accumulates_bursts_and_retains_axis_across_remounts_and_gaps(
             } else {
                 gpui_kit::TouchPhase::Moved
             },
+            source: gpui_kit::ScrollSource::Pointer,
         });
         window
             .update(cx, |view, _, cx| {
@@ -1879,11 +1891,12 @@ fn list_scroll_accumulates_bursts_and_retains_axis_across_remounts_and_gaps(
         (point(px(1.0), px(40.0)), px(0.0)),
         (point(px(-40.0), px(-3.0)), px(-3.0)),
     ] {
-        visual.simulate_event(gpui_kit::ScrollWheelEvent {
+        visual.simulate_event(gpui_kit::ScrollEvent {
             position,
             delta: gpui_kit::ScrollDelta::Pixels(delta),
             modifiers: Modifiers::default(),
             touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
         });
         visual.run_until_parked();
         window

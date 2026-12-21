@@ -763,7 +763,7 @@ fn open_probe_window(startup: LoadedUserConfig, cx: &mut App) {
         ThemeMode::System => {}
     }
     let bounds = Bounds::centered(None, size(px(1180.0), px(780.0)), cx);
-    cx.open_window(
+    let open = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -790,8 +790,12 @@ fn open_probe_window(startup: LoadedUserConfig, cx: &mut App) {
             });
             view
         },
-    )
-    .expect("failed to open Probe's application window");
+    );
+    cx.spawn(async move |_cx| {
+        open.await
+            .expect("failed to open Probe's application window");
+    })
+    .detach();
 }
 
 #[cfg(target_os = "macos")]

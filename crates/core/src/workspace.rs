@@ -11,7 +11,7 @@ static NEXT_WORKSPACE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_workspace_generation() -> u64 {
     NEXT_WORKSPACE_GENERATION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
             generation.checked_add(1)
         })
         .expect("workspace generation exhausted")

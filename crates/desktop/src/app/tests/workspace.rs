@@ -471,11 +471,12 @@ fn request_editor_lists_scroll_when_the_pointer_is_over_a_field(cx: &mut TestApp
                     field.size.height / 2.0,
                 );
             // Each adapter only needs to prove that its field reaches the shared coordinator.
-            visual.simulate_event(gpui_kit::ScrollWheelEvent {
+            visual.simulate_event(gpui_kit::ScrollEvent {
                 position,
                 delta: gpui_kit::ScrollDelta::Pixels(point(px(2.0), px(-8.0))),
                 modifiers: Modifiers::default(),
                 touch_phase: gpui_kit::TouchPhase::Started,
+                source: gpui_kit::ScrollSource::Pointer,
             });
             assert_eq!(
                 window

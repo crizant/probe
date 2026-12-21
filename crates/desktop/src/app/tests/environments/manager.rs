@@ -269,11 +269,12 @@ fn environment_manager_scrolls_variables_when_the_pointer_is_over_a_field(cx: &m
         let field = visual.debug_bounds(selector).unwrap();
         visual.simulate_click(field.center(), Modifiers::default());
         visual.run_until_parked();
-        visual.simulate_event(gpui_kit::ScrollWheelEvent {
+        visual.simulate_event(gpui_kit::ScrollEvent {
             position: field.center(),
             delta: gpui_kit::ScrollDelta::Pixels(point(px(2.0), px(-8.0))),
             modifiers: Modifiers::default(),
             touch_phase: gpui_kit::TouchPhase::Started,
+            source: gpui_kit::ScrollSource::Pointer,
         });
         workspace.update(cx, |view, _, _| {
             assert_eq!(

@@ -79,7 +79,7 @@ make the smallest coherent change.
 
 ## Cursor Cloud specific instructions
 
-Cloud agents use Rust 1.95.0 from `rust-toolchain.toml`. Linux builds need the
+Cloud agents use Rust 1.100.0 from `rust-toolchain.toml`. Linux builds need the
 GPUI packages from CI (`.github/workflows/ci.yml`) plus `mesa-vulkan-drivers`, so
 `probe-desktop` can open on a software Vulkan device, and `xdg-desktop-portal`
 with `xdg-desktop-portal-gtk`, so desktop file dialogs work. Unset

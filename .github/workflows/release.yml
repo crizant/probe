@@ -13,7 +13,7 @@ env:
 
 jobs:
   validate:
-    name: Validate MSRV (Rust 1.95)
+    name: Validate MSRV (Rust 1.100)
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -27,7 +27,7 @@ jobs:
         run: bash scripts/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.100.0
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install GPUI Linux dependencies
@@ -54,7 +54,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # Override the repository's MSRV toolchain for all build subprocesses.
-      RUSTUP_TOOLCHAIN: "1.99.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     strategy:
       fail-fast: false
       matrix:
@@ -136,7 +136,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # Override the repository's MSRV toolchain for all build subprocesses.
-      RUSTUP_TOOLCHAIN: "1.99.0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     strategy:
       fail-fast: false
       matrix:

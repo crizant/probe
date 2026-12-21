@@ -871,11 +871,12 @@ fn certificate_list_scrollbar_reaches_overflow_rows(cx: &mut TestAppContext) {
             .y
     });
     assert!(max_offset > px(0.0));
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: list.center(),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), -max_offset)),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Started,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     visual.run_until_parked();
     let last_row = visual.debug_bounds("environment-certificate-39").unwrap();

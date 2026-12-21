@@ -9,7 +9,7 @@ crate:
   name: probe
   class: workspace-root
   edition: "2024"
-  msrv: "1.95"
+  msrv: "1.100"
   unsafe_policy: forbid
 
 goals:

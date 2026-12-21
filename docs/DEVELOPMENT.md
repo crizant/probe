@@ -5,9 +5,9 @@ live in [AGENTS.md](../AGENTS.md); release packaging is in [PACKAGING.md](PACKAG
 
 ## Rust Toolchains
 
-`rust-toolchain.toml` selects Rust 1.95.0, the workspace MSRV. CI and release
+`rust-toolchain.toml` selects Rust 1.100.0, the workspace MSRV. CI and release
 validation run formatting, Clippy, and tests on that version across supported
-platforms. Production artifacts use Rust 1.99.0, pinned by `RUSTUP_TOOLCHAIN` in
+platforms. Production artifacts use Rust 1.100.1, pinned by `RUSTUP_TOOLCHAIN` in
 [release.yml](../.github/workflows/release.yml); this does not raise the MSRV.
 Keep versions explicit and toolchain changes separate from GPUI/dependency upgrades.
 

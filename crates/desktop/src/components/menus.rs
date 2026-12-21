@@ -102,7 +102,14 @@ fn shortcut_label_for_binding(binding: &gpui_kit::KeyBinding) -> String {
 }
 
 fn shortcut_label_for_keystroke(keystroke: &gpui_kit::KeybindingKeystroke) -> String {
-    let label = keystroke.to_string();
+    let os = if cfg!(target_os = "macos") {
+        gpui_kit::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui_kit::OperatingSystem::Windows
+    } else {
+        gpui_kit::OperatingSystem::Linux
+    };
+    let label = keystroke.display(os).to_string();
     if let Some(prefix) = label.strip_suffix("enter") {
         format!("{prefix}⏎")
     } else {

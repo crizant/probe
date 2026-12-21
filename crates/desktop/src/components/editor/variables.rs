@@ -364,14 +364,6 @@ pub(in crate::components) struct VariableHighlightPrepaintState {
     pub(in crate::components) scroll_offset: Pixels,
 }
 
-impl IntoElement for VariableHighlightElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for VariableHighlightElement {
     type RequestLayoutState = ();
     type PrepaintState = VariableHighlightPrepaintState;
