@@ -185,7 +185,7 @@ impl TimelineEntry {
         };
         Self {
             event,
-            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            time: jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string(),
             display,
             original,
         }

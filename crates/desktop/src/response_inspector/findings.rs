@@ -1,6 +1,6 @@
 //! JWT and Unix timestamp classification.
 
-use chrono::{DateTime, Local, TimeDelta, TimeZone, Utc};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 
 use super::{JwtClaim, JwtFinding, TimestampDisplay, TimestampFinding};
 
@@ -219,15 +219,10 @@ fn classify_unix_timestamp(number: i64) -> Option<TimestampCandidate> {
 }
 
 fn plausible_epoch_millis(epoch_millis: i64) -> bool {
-    let start = Utc
-        .with_ymd_and_hms(2000, 1, 1, 0, 0, 0)
-        .unwrap()
-        .timestamp_millis();
-    let end = Utc
-        .with_ymd_and_hms(2100, 1, 1, 0, 0, 0)
-        .unwrap()
-        .timestamp_millis();
-    (start..end).contains(&epoch_millis)
+    // 2000-01-01T00:00:00Z .. 2100-01-01T00:00:00Z
+    const START_2000_UTC_MILLIS: i64 = 946_684_800_000;
+    const END_2100_UTC_MILLIS: i64 = 4_102_444_800_000;
+    (START_2000_UTC_MILLIS..END_2100_UTC_MILLIS).contains(&epoch_millis)
 }
 
 fn timestamp_key_score(key: &str) -> u8 {
@@ -273,42 +268,43 @@ fn value_to_compact_string(value: &serde_json::Value) -> String {
 }
 
 pub(super) fn format_millis_local(epoch_millis: i64, precise: bool) -> String {
-    let Some(datetime) = DateTime::from_timestamp_millis(epoch_millis) else {
+    let Ok(timestamp) = Timestamp::from_millisecond(epoch_millis) else {
         return "Invalid timestamp".to_owned();
     };
-    format_datetime(datetime.with_timezone(&Local), precise)
+    format_datetime(&timestamp.to_zoned_datetime(TimeZone::system()), precise)
 }
 
 pub(super) fn format_millis_utc(epoch_millis: i64, precise: bool) -> String {
-    let Some(datetime) = DateTime::from_timestamp_millis(epoch_millis) else {
+    let Ok(timestamp) = Timestamp::from_millisecond(epoch_millis) else {
         return "Invalid timestamp".to_owned();
     };
-    format_datetime(datetime, precise)
+    format_datetime(&timestamp.to_zoned_datetime(TimeZone::UTC), precise)
 }
 
-fn format_datetime<Tz: TimeZone>(datetime: DateTime<Tz>, precise: bool) -> String
-where
-    Tz::Offset: std::fmt::Display,
-{
+fn format_datetime(datetime: &ZonedDateTime, precise: bool) -> String {
     if precise {
-        datetime.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
+        datetime.strftime("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
     } else {
-        datetime.format("%Y-%m-%d %H:%M:%S %:z").to_string()
+        datetime.strftime("%Y-%m-%d %H:%M:%S %:z").to_string()
     }
 }
 
 fn expiration_relative(epoch_millis: i64) -> String {
-    let now = Utc::now().timestamp_millis();
-    let delta = epoch_millis - now;
-    let duration = TimeDelta::try_milliseconds(delta.abs()).unwrap_or(TimeDelta::MAX);
-    let text = if duration.num_days() > 0 {
-        format!("{}d", duration.num_days())
-    } else if duration.num_hours() > 0 {
-        format!("{}h", duration.num_hours())
-    } else if duration.num_minutes() > 0 {
-        format!("{}m", duration.num_minutes())
+    let now = Timestamp::now().as_millisecond();
+    let delta = i128::from(epoch_millis) - i128::from(now);
+    let abs_millis = delta.unsigned_abs();
+    let days = abs_millis / 86_400_000;
+    let hours = abs_millis / 3_600_000;
+    let minutes = abs_millis / 60_000;
+    let seconds = abs_millis / 1_000;
+    let text = if days > 0 {
+        format!("{days}d")
+    } else if hours > 0 {
+        format!("{hours}h")
+    } else if minutes > 0 {
+        format!("{minutes}m")
     } else {
-        format!("{}s", duration.num_seconds())
+        format!("{seconds}s")
     };
     if delta >= 0 {
         format!("Expires in {text}")
