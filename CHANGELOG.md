@@ -6,6 +6,8 @@ Release dates use Australia/Brisbane time (UTC+10).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-21
+
 ### Added
 
 - Manage HTTP and GraphQL body variants in the desktop request editor and CLI.
@@ -807,6 +809,7 @@ No notable user-facing changes.
 - Manage requests, folders, environments, and variables, and save response bodies to files.
 - Import Postman collections and Yaak workspaces.
 
+[2.5.0]: https://github.com/crizant/probe/releases/tag/v2.5.0
 [2.4.3]: https://github.com/crizant/probe/releases/tag/v2.4.3
 [2.4.2]: https://github.com/crizant/probe/releases/tag/v2.4.2
 [2.4.1]: https://github.com/crizant/probe/releases/tag/v2.4.1
