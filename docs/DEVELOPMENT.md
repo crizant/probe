@@ -98,9 +98,9 @@ required CI checks before merging. Stop when the requested work and checks pass.
 
 [Rust-TOPS](https://github.com/Hedronite/rust-tops/blob/v0.1.3/RUST_TOPS.md) is the
 review protocol; [rust-tops.yaml](../rust-tops.yaml) describes Probe's gates.
-[CI](../.github/workflows/ci.yml) owns full coverage, CRAP, advisories, and applicable
-mutation checks. Local quality reruns are for failures, coverage gaps, or higher-risk
-changes; coverage also runs workspace tests. Use CI's pinned tool versions when
+[CI](../.github/workflows/ci.yml) owns full coverage, CRAP, and advisories.
+Local quality reruns are for failures, coverage gaps, or higher-risk changes.
+Coverage also runs workspace tests. Use CI's pinned tool versions when
 installing tools. Use these commands and scripts rather than `cargo tops gate`,
 which duplicates checks and does not enforce Probe's configured thresholds.
 
@@ -131,11 +131,11 @@ export LLVM_COV="$(xcrun --find llvm-cov)"
 export LLVM_PROFDATA="$(xcrun --find llvm-profdata)"
 ```
 
-### Mutation Review
+### Local Mutation Review
 
-CI runs diff-scoped mutation testing on PRs changing Rust source in
-`crates/{application,cli,core,http,websocket,opencollection,postman,yaak}/src`.
-For a local investigation, include all changed production lines in the diff. Use
+Run diff-scoped mutation testing locally when investigating coverage gaps.
+Use `cargo-mutants` 27.1.0, the version supported by the wrapper. Include all
+changed production lines in the diff. Use
 `git add -N path/to/new.rs` for new files, then:
 
 ```bash
@@ -157,8 +157,7 @@ This reuses incremental artifacts and runs mutants serially.
 It temporarily changes source: do not edit, run watchers, or run other Cargo
 commands there during the check. Prefer a dedicated checkout, verify restoration
 after interruption, and rebuild if needed. Default scratch mode keeps the checkout
-editable. Desktop mutation testing remains local and selective.
+editable. Use targeted diffs for desktop mutation testing.
 
-Investigate survivors. Add tests for missing behavior assertions; document equivalent
-or irrelevant mutants in the review. CI uploads quality and mutation reports for
-investigation. Describe architectural decisions and remaining limitations at handoff.
+Investigate survivors. Add tests for missing behavior assertions and document equivalent
+or irrelevant mutants in the review. The runner writes local results to `mutants.out/`.
