@@ -717,16 +717,18 @@ impl ProbeApp {
                     ] {
                         popup = popup.child(certificate_detail(theme, label, value, None));
                     }
-                    let expires: chrono::DateTime<chrono::Utc> = metadata.not_after.into();
+                    let expiry = jiff::Timestamp::try_from(metadata.not_after)
+                        .map(|timestamp| {
+                            timestamp
+                                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                                .strftime("%-d %b %Y")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| metadata.expires.clone());
                     popup = popup.child(
-                        certificate_detail(
-                            theme,
-                            "Expiry",
-                            &expires.format("%-d %b %Y").to_string(),
-                            warning,
-                        )
-                        .id("active-certificate-expiry")
-                        .hint(theme, format!("Expires {}", metadata.expires)),
+                        certificate_detail(theme, "Expiry", &expiry, warning)
+                            .id("active-certificate-expiry")
+                            .hint(theme, format!("Expires {}", metadata.expires)),
                     );
                 } else {
                     popup = popup.child(

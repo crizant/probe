@@ -222,6 +222,10 @@ impl Theme {
     /// infrastructure (scrollbars, resize handles) share the same tokens.
     pub(crate) fn sync_theme(theme: Self, cx: &mut gpui_kit::App) {
         let gpui_theme = gpui_kit::base::Theme::global_mut(cx);
+        gpui_theme.appearance = match theme.appearance {
+            ThemeAppearance::Light => gpui_kit::base::ThemeAppearance::Light,
+            ThemeAppearance::Dark => gpui_kit::base::ThemeAppearance::Dark,
+        };
         gpui_theme.tokens = theme.semantic_tokens();
         let scrollbar = theme.colors.scrollbar;
         let thumb_radius = px(theme.metrics.radius_small);
@@ -275,81 +279,75 @@ impl Theme {
             ThemeAppearance::Dark => 0.32,
         };
         let shadow = self.elevation_shadow(shadow_alpha);
-        let body_line = px(self.typography.body_size * self.typography.body_line_height);
-        SemanticThemeTokens {
-            colors: ColorTokens {
-                background: self.colors.surfaces.window.into(),
-                foreground: self.colors.text.primary.into(),
-                surface: self.colors.surfaces.raised.into(),
-                surface_foreground: self.colors.text.primary.into(),
-                primary: self.colors.actions.accent.into(),
-                primary_foreground: self.colors.text.inverse.into(),
-                secondary: self.colors.surfaces.raised.into(),
-                secondary_foreground: self.colors.text.secondary.into(),
-                muted: self.colors.surfaces.sidebar.into(),
-                muted_foreground: self.colors.text.muted.into(),
-                accent: self.colors.selection.inactive_background.into(),
-                accent_foreground: self.colors.text.primary.into(),
-                destructive: self.colors.status.error.into(),
-                destructive_foreground: self.colors.text.inverse.into(),
-                border: self.colors.borders.standard.into(),
-                input: self.colors.borders.standard.into(),
-                ring: self.colors.borders.focused.into(),
-                selection: self.editor_selection(),
-            },
-            radius: RadiusTokens {
-                none: px(0.0),
-                sm: px(self.metrics.radius_small),
-                md: px(self.metrics.radius_medium),
-                lg: px(self.metrics.radius_large),
-                xl: px(self.metrics.radius_large),
-                full: px(9999.0),
-            },
-            spacing: SpacingTokens {
-                xxs: px(2.0),
-                xs: px(self.metrics.spacing_1),
-                sm: px(self.metrics.spacing_2),
-                md: px(self.metrics.spacing_3),
-                lg: px(self.metrics.spacing_4),
-                xl: px(20.0),
-                xxl: px(24.0),
-            },
-            typography: TypographyTokens {
-                sans: self.typography.interface_family.into(),
-                mono: self.typography.monospace_family.into(),
-                xs: TextStyleToken {
-                    size: px(self.typography.caption_size),
-                    line_height: px(16.0),
-                    weight: FontWeight::NORMAL,
-                },
-                sm: TextStyleToken {
-                    size: px(self.typography.body_size),
-                    line_height: body_line,
-                    weight: FontWeight::NORMAL,
-                },
-                md: TextStyleToken {
-                    size: px(self.typography.body_size),
-                    line_height: body_line,
-                    weight: FontWeight::NORMAL,
-                },
-                lg: TextStyleToken {
-                    size: px(15.0),
-                    line_height: px(22.0),
-                    weight: FontWeight::NORMAL,
-                },
-                xl: TextStyleToken {
-                    size: px(self.typography.title_size),
-                    line_height: px(32.0),
-                    weight: FontWeight::SEMIBOLD,
-                },
-                mono_md: TextStyleToken {
-                    size: px(self.typography.body_size),
-                    line_height: px(20.0),
-                    weight: FontWeight::NORMAL,
-                },
-            },
-            shadow: ShadowTokens::elevations(shadow),
-        }
+        let mut colors = ColorTokens::default();
+        colors.background = self.colors.surfaces.window.into();
+        colors.foreground = self.colors.text.primary.into();
+        colors.surface = self.colors.surfaces.raised.into();
+        colors.surface_foreground = self.colors.text.primary.into();
+        colors.primary = self.colors.actions.accent.into();
+        colors.primary_foreground = self.colors.text.inverse.into();
+        colors.secondary = self.colors.surfaces.raised.into();
+        colors.secondary_foreground = self.colors.text.secondary.into();
+        colors.muted = self.colors.surfaces.sidebar.into();
+        colors.muted_foreground = self.colors.text.muted.into();
+        colors.accent = self.colors.selection.inactive_background.into();
+        colors.accent_foreground = self.colors.text.primary.into();
+        colors.destructive = self.colors.status.error.into();
+        colors.destructive_foreground = self.colors.text.inverse.into();
+        colors.border = self.colors.borders.standard.into();
+        colors.input = self.colors.borders.standard.into();
+        colors.ring = self.colors.borders.focused.into();
+        colors.selection = self.editor_selection();
+
+        let mut radius = RadiusTokens::default();
+        radius.none = px(0.0);
+        radius.sm = px(self.metrics.radius_small);
+        radius.md = px(self.metrics.radius_medium);
+        radius.lg = px(self.metrics.radius_large);
+        radius.xl = px(self.metrics.radius_large);
+        radius.full = px(9999.0);
+
+        let mut spacing = SpacingTokens::default();
+        spacing.xxs = px(2.0);
+        spacing.xs = px(self.metrics.spacing_1);
+        spacing.sm = px(self.metrics.spacing_2);
+        spacing.md = px(self.metrics.spacing_3);
+        spacing.lg = px(self.metrics.spacing_4);
+        spacing.xl = px(20.0);
+        spacing.xxl = px(24.0);
+
+        let text_style = |size: f32, line_height: f32, weight: FontWeight| {
+            let mut style = TextStyleToken::default();
+            style.size = px(size);
+            style.line_height = px(line_height);
+            style.weight = weight;
+            style
+        };
+        let mut typography = TypographyTokens::default();
+        typography.sans = self.typography.interface_family.into();
+        typography.mono = self.typography.monospace_family.into();
+        typography.xs = text_style(self.typography.caption_size, 16.0, FontWeight::NORMAL);
+        typography.sm = text_style(
+            self.typography.body_size,
+            self.typography.body_size * self.typography.body_line_height,
+            FontWeight::NORMAL,
+        );
+        typography.md = text_style(
+            self.typography.body_size,
+            self.typography.body_size * self.typography.body_line_height,
+            FontWeight::NORMAL,
+        );
+        typography.lg = text_style(15.0, 22.0, FontWeight::NORMAL);
+        typography.xl = text_style(self.typography.title_size, 32.0, FontWeight::SEMIBOLD);
+        typography.mono_md = text_style(self.typography.body_size, 20.0, FontWeight::NORMAL);
+
+        let mut tokens = SemanticThemeTokens::default();
+        tokens.colors = colors;
+        tokens.radius = radius;
+        tokens.spacing = spacing;
+        tokens.typography = typography;
+        tokens.shadow = ShadowTokens::elevations(shadow);
+        tokens
     }
 
     #[must_use]

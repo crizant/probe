@@ -777,11 +777,12 @@ fn image_response_replaces_pretty_with_scrollable_preview(cx: &mut TestAppContex
         .expect("test window should remain open");
 
     let mut visual = VisualTestContext::from_window(window.into(), cx);
-    visual.simulate_event(gpui_kit::ScrollWheelEvent {
+    visual.simulate_event(gpui_kit::ScrollEvent {
         position: preview_bounds.center(),
         delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
         modifiers: Modifiers::default(),
         touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
     });
     let image_after = visual
         .debug_bounds("response-preview-image")

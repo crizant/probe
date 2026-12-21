@@ -695,7 +695,7 @@ impl RenderOnce for ListScrollRegion {
             // runs after the input. The input stops a wheel only when its offset
             // changes; a locked horizontal frame can still carry vertical drift
             // once the text is clamped, and that frame must not reach the list.
-            .on_scroll_wheel(move |_event, _window, cx| {
+            .on_scroll(move |_event, _window, cx| {
                 if yielded_gesture.read(cx).gesture.yielded_to_field {
                     cx.stop_propagation();
                 }
@@ -711,99 +711,97 @@ impl RenderOnce for ListScrollRegion {
                         let scroll = scroll.clone();
                         let gesture = gesture.clone();
                         let view = window.current_view();
-                        window.on_mouse_event(
-                            move |event: &ScrollWheelEvent, phase, window, cx| {
-                                if !phase.capture() || !hitbox.should_handle_scroll(window) {
-                                    return;
-                                }
-                                let precise = event.delta.precise();
-                                let delta = event.delta.pixel_delta(window.line_height());
-                                let mut state = None;
-                                let target = gesture.update(cx, |list, cx| {
-                                    let fields = &list.fields;
-                                    let target = classify_listed_field_wheel(
-                                        &mut list.gesture,
-                                        ListedFieldWheelSample {
-                                            at: Instant::now(),
-                                            phase: event.touch_phase,
-                                            precise,
-                                            shift: event.modifiers.shift,
-                                            delta_x: delta.x,
-                                            delta_y: delta.y,
-                                        },
-                                        || {
-                                            state = fields
-                                                .iter()
-                                                .find(|state| {
-                                                    let input = state.read(cx);
-                                                    input.focus_handle(cx).is_focused(window)
-                                                        && input
-                                                            .input_bounds()
-                                                            .contains(&event.position)
-                                                })
-                                                .cloned();
-                                            state.as_ref().is_some_and(|state| {
-                                                single_line_input_overflows(state.read(cx))
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                            if !phase.capture() || !hitbox.should_handle_scroll(window) {
+                                return;
+                            }
+                            let precise = event.delta.precise();
+                            let delta = event.delta.pixel_delta(window.line_height());
+                            let mut state = None;
+                            let target = gesture.update(cx, |list, cx| {
+                                let fields = &list.fields;
+                                let target = classify_listed_field_wheel(
+                                    &mut list.gesture,
+                                    ListedFieldWheelSample {
+                                        at: Instant::now(),
+                                        phase: event.touch_phase,
+                                        precise,
+                                        shift: event.modifiers.shift,
+                                        delta_x: delta.x,
+                                        delta_y: delta.y,
+                                    },
+                                    || {
+                                        state = fields
+                                            .iter()
+                                            .find(|state| {
+                                                let input = state.read(cx);
+                                                input.focus_handle(cx).is_focused(window)
+                                                    && input
+                                                        .input_bounds()
+                                                        .contains(&event.position)
                                             })
-                                        },
-                                    );
-                                    list.gesture.yielded_to_field =
-                                        matches!(target, ListedFieldWheel::Field);
-                                    target
-                                });
-                                match target {
-                                    // The field's own handler applies this delta and
-                                    // clamps it against the current range immediately.
-                                    ListedFieldWheel::Field => {
-                                        let state = state.as_ref().expect("eligible field");
-                                        if gesture
-                                            .read(cx)
-                                            .pending_text_scroll
-                                            .contains_key(&state.entity_id())
-                                        {
-                                            let delta = event.delta.pixel_delta(
-                                                state
-                                                    .read(cx)
-                                                    .line_height()
-                                                    .unwrap_or(window.line_height()),
-                                            );
-                                            gesture.update(cx, |list, cx| {
-                                                list.scroll_field_text(state, delta.x, cx)
-                                            });
-                                            cx.stop_propagation();
-                                        }
-                                    }
-                                    ListedFieldWheel::ShiftText => {
-                                        let state = state.as_ref().expect("eligible field");
+                                            .cloned();
+                                        state.as_ref().is_some_and(|state| {
+                                            single_line_input_overflows(state.read(cx))
+                                        })
+                                    },
+                                );
+                                list.gesture.yielded_to_field =
+                                    matches!(target, ListedFieldWheel::Field);
+                                target
+                            });
+                            match target {
+                                // The field's own handler applies this delta and
+                                // clamps it against the current range immediately.
+                                ListedFieldWheel::Field => {
+                                    let state = state.as_ref().expect("eligible field");
+                                    if gesture
+                                        .read(cx)
+                                        .pending_text_scroll
+                                        .contains_key(&state.entity_id())
+                                    {
                                         let delta = event.delta.pixel_delta(
                                             state
                                                 .read(cx)
                                                 .line_height()
                                                 .unwrap_or(window.line_height()),
                                         );
-                                        if delta.y != px(0.0) {
-                                            gesture.update(cx, |list, cx| {
-                                                list.scroll_field_text(state, delta.y, cx)
-                                            });
-                                        }
-                                        cx.stop_propagation();
-                                    }
-                                    ListedFieldWheel::List { delta_y } => {
-                                        // Keep this path over gaps too: GPUI's vertical-only
-                                        // scroll fallback maps a horizontal-only delta to y,
-                                        // breaking the shared axis as rows pass the pointer.
-                                        if scroll_list_vertically(&scroll, delta_y) {
-                                            cx.notify(view);
-                                        }
-                                        // Stop before the input's bubble handler. That
-                                        // handler repaints on every wheel tick and
-                                        // swallows the event when a horizontal
-                                        // component moves its own text.
+                                        gesture.update(cx, |list, cx| {
+                                            list.scroll_field_text(state, delta.x, cx)
+                                        });
                                         cx.stop_propagation();
                                     }
                                 }
-                            },
-                        );
+                                ListedFieldWheel::ShiftText => {
+                                    let state = state.as_ref().expect("eligible field");
+                                    let delta = event.delta.pixel_delta(
+                                        state
+                                            .read(cx)
+                                            .line_height()
+                                            .unwrap_or(window.line_height()),
+                                    );
+                                    if delta.y != px(0.0) {
+                                        gesture.update(cx, |list, cx| {
+                                            list.scroll_field_text(state, delta.y, cx)
+                                        });
+                                    }
+                                    cx.stop_propagation();
+                                }
+                                ListedFieldWheel::List { delta_y } => {
+                                    // Keep this path over gaps too: GPUI's vertical-only
+                                    // scroll fallback maps a horizontal-only delta to y,
+                                    // breaking the shared axis as rows pass the pointer.
+                                    if scroll_list_vertically(&scroll, delta_y) {
+                                        cx.notify(view);
+                                    }
+                                    // Stop before the input's bubble handler. That
+                                    // handler repaints on every wheel tick and
+                                    // swallows the event when a horizontal
+                                    // component moves its own text.
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
                     },
                 )
                 .absolute()

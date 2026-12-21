@@ -242,7 +242,7 @@ syntax) stay distinct.
 ## Development
 
 Install [rustup](https://rustup.rs/) and enter the repository. The checked-in
-`rust-toolchain.toml` automatically selects Rust 1.95.0 and installs the `rustfmt`
+`rust-toolchain.toml` automatically selects Rust 1.100.0 and installs the `rustfmt`
 and `clippy` components. Verify the environment with:
 
 ```bash
@@ -272,8 +272,8 @@ cargo test
 
 Release builds are created by GitHub Actions when a version tag such as `v0.2.0`
 is pushed. CI and release validation check compatibility with the declared Rust
-1.95 MSRV using Rust 1.95.0. Production CLI and desktop artifacts are built with
-explicitly pinned Rust 1.99.0. Use the release helper from a clean worktree:
+1.100 MSRV using Rust 1.100.0. Production CLI and desktop artifacts are built with
+explicitly pinned Rust 1.100.1. Use the release helper from a clean worktree:
 
 ```bash
 scripts/release.sh 0.2.0

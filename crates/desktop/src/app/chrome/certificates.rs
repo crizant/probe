@@ -140,13 +140,15 @@ impl ProbeApp {
                                 });
                                 let label = metadata
                                     .map(|m| {
-                                        let expires: chrono::DateTime<chrono::Utc> =
-                                            m.not_after.into();
-                                        format!(
-                                            "{} · Expires {}",
-                                            m.subject,
-                                            expires.format("%-d %b %Y")
-                                        )
+                                        let expiry = jiff::Timestamp::try_from(m.not_after)
+                                            .map(|timestamp| {
+                                                timestamp
+                                                    .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                                                    .strftime("%-d %b %Y")
+                                                    .to_string()
+                                            })
+                                            .unwrap_or_else(|_| m.expires.clone());
+                                        format!("{} · Expires {expiry}", m.subject)
                                     })
                                     .unwrap_or_else(|| {
                                         if dialog

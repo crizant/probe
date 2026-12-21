@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use gpui_kit::base::{Input, InputBase, input::InputState};
 use gpui_kit::{
     Context, Entity, IntoElement, Render, SharedString, TestAppContext, VisualTestContext, hsla,
-    point, prelude::*, px, size, transparent_black,
+    point, px, size, transparent_black,
 };
 
 use super::core::detect_indentation;

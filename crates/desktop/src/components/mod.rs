@@ -27,7 +27,7 @@ use gpui_kit::{
     ClickEvent, ContentMask, Context, Edges, Element, ElementId, Entity, EntityId, FocusHandle,
     Focusable, FontWeight, GlobalElementId, HighlightStyle, HitboxBehavior, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
-    ParentElement as _, Pixels, Point, Render, RenderOnce, Role, ScrollHandle, ScrollWheelEvent,
+    ParentElement as _, Pixels, Point, Render, RenderOnce, Role, ScrollEvent, ScrollHandle,
     ShapedLine, SharedString, StatefulInteractiveElement as _, Style, Styled as _, Subscription,
     Task, TextAlign, TextRun, TransformationMatrix, Window, canvas, deferred, div, point,
     prelude::FluentBuilder as _, px, relative, size, transparent_black,

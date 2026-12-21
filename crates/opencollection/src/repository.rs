@@ -118,7 +118,7 @@ impl WorkspaceBaseline {
         static NEXT_BASELINE: AtomicU64 = AtomicU64::new(1);
         Self(
             NEXT_BASELINE
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                     next.checked_add(1)
                 })
                 .expect("repository baseline identifiers exhausted"),
