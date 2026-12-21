@@ -2661,6 +2661,11 @@ fn cli_manages_http_and_graphql_body_variants_and_runs_override_without_persisti
         "Secondary",
     ]);
     assert_eq!(renamed["variants"][1]["title"], "Secondary");
+    assert!(
+        fs::read_to_string(&workspace)
+            .unwrap()
+            .contains("x-keep: single")
+    );
 
     let duplicated = run_json(&[
         "request",
@@ -3037,5 +3042,74 @@ fn cli_recovers_empty_variants_keeps_request_set_atomic_and_uses_stable_exit_cod
         assert_eq!(value["error"]["category"], "request_configuration");
     }
 
+    fs::remove_file(workspace).unwrap();
+}
+
+#[test]
+fn graphql_variant_create_persists_each_optional_field_on_its_own() {
+    let workspace = temporary_path("graphql-variant-create-fields.yml");
+    fs::write(&workspace, concat!(
+        "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+        "  - info: { name: Native, type: graphql }\n    graphql:\n      method: POST\n",
+        "      url: https://example.test/graphql\n      body: { query: 'query { a }', x-extra: original }\n",
+    )).unwrap();
+    let run = |args: &[&str]| {
+        let output = probe()
+            .args(["request", "variant"])
+            .arg(args[0])
+            .arg(&workspace)
+            .arg("items/0")
+            .args(&args[1..])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    for (offset, (flag, input, field, expected)) in [
+        (
+            "--graphql-query",
+            "query { b }",
+            "query",
+            serde_json::json!("query { b }"),
+        ),
+        (
+            "--graphql-variables",
+            r#"{"id":3}"#,
+            "variables",
+            serde_json::json!({"id": 3}),
+        ),
+        (
+            "--graphql-operation-name",
+            r#""Named""#,
+            "operationName",
+            serde_json::json!("Named"),
+        ),
+        (
+            "--graphql-extensions",
+            r#"{"cache":true}"#,
+            "extensions",
+            serde_json::json!({"cache": true}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let index = (offset + 1).to_string();
+        run(&[
+            "create", "--title", field, "--index", &index, flag, input, "--json",
+        ]);
+        let output = run(&["list", "--json"]);
+        let listed: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(listed["variants"][offset + 1]["graphql"][field], expected);
+    }
+    run(&["rename", "--variant", "Default", "--title", "Primary"]);
+    let output = String::from_utf8(run(&["list"])).unwrap();
+    assert!(output.contains("Primary"), "{output}");
+    let yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&workspace).unwrap()).unwrap();
+    assert_eq!(
+        yaml["items"][0]["graphql"]["body"][0]["body"]["x-extra"],
+        "original"
+    );
     fs::remove_file(workspace).unwrap();
 }

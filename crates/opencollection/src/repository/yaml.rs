@@ -307,6 +307,21 @@ fn is_supported_http_variant(value: &Value) -> bool {
     value.get("body").is_some_and(is_supported_http_body)
 }
 
+fn variant_origin_slice(
+    origins: Option<&VariantOrigins>,
+    variant_count: usize,
+) -> Result<Option<&[Option<usize>]>, RequestProtocolError> {
+    match origins {
+        Some(VariantOrigins::FromVariants(list)) if list.len() != variant_count => {
+            Err(RequestProtocolError::InvalidBodySelection(
+                "body variant origins must match the number of variants".into(),
+            ))
+        }
+        Some(VariantOrigins::FromVariants(list)) => Ok(Some(list)),
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn merge_http_body_patch(
     existing: Option<&Value>,
     body: &RequestBody,
@@ -329,7 +344,7 @@ pub(super) fn merge_http_body_patch(
             merge_variant_sequence(
                 existing_variants,
                 variants,
-                origins,
+                variant_origin_slice(origins, variants.len())?,
                 is_supported_http_variant,
                 merge_http_body_value,
                 body_value,
@@ -341,12 +356,7 @@ pub(super) fn merge_http_body_patch(
                     "cannot create body variants from an unsupported HTTP body type",
                 ));
             }
-            let origin_slice = match origins {
-                Some(VariantOrigins::FromVariants(list)) if list.len() == variants.len() => {
-                    Some(list.as_slice())
-                }
-                _ => None,
-            };
+            let origin_slice = variant_origin_slice(origins, variants.len())?;
             Value::Sequence(
                 variants
                     .iter()
@@ -405,25 +415,20 @@ pub(super) fn merge_graphql_body_patch(
     existing: Option<&Value>,
     body: &GraphqlBody,
     origins: Option<&VariantOrigins>,
-) -> Value {
-    match (existing, body) {
+) -> Result<Value, RequestProtocolError> {
+    Ok(match (existing, body) {
         (Some(Value::Sequence(existing_variants)), GraphqlBody::Variants(variants)) => {
             merge_variant_sequence(
                 existing_variants,
                 variants,
-                origins,
+                variant_origin_slice(origins, variants.len())?,
                 |_| true,
                 merge_graphql_operation_value,
                 graphql_operation_value,
             )
         }
         (Some(existing_single @ Value::Mapping(_)), GraphqlBody::Variants(variants)) => {
-            let origin_slice = match origins {
-                Some(VariantOrigins::FromVariants(list)) if list.len() == variants.len() => {
-                    Some(list.as_slice())
-                }
-                _ => None,
-            };
+            let origin_slice = variant_origin_slice(origins, variants.len())?;
             Value::Sequence(
                 variants
                     .iter()
@@ -467,7 +472,7 @@ pub(super) fn merge_graphql_body_patch(
             body_yaml
         }
         (_, body) => graphql_body_value(body),
-    }
+    })
 }
 
 fn collapsed_origin_body<'a>(
@@ -503,7 +508,7 @@ fn collapsed_origin_body<'a>(
 fn merge_variant_sequence<T: BodyVariantItem>(
     existing: &[Value],
     variants: &[T],
-    origins: Option<&VariantOrigins>,
+    origin_slice: Option<&[Option<usize>]>,
     is_projected: impl Fn(&Value) -> bool,
     merge_body: impl Fn(&mut Value, &T::Value),
     new_body: impl Fn(&T::Value) -> Value,
@@ -513,12 +518,6 @@ fn merge_variant_sequence<T: BodyVariantItem>(
         .enumerate()
         .filter_map(|(idx, value)| is_projected(value).then_some(idx))
         .collect();
-    let origin_slice = match origins {
-        Some(VariantOrigins::FromVariants(list)) if list.len() == variants.len() => {
-            Some(list.as_slice())
-        }
-        _ => None,
-    };
     let surviving_origins: std::collections::HashSet<usize> = origin_slice
         .into_iter()
         .flatten()

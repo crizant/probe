@@ -85,8 +85,6 @@ pub trait BodyVariantItem: Clone {
     fn set_selected(&mut self, selected: bool);
     /// Returns a reference to the variant payload.
     fn value(&self) -> &Self::Value;
-    /// Returns a mutable reference to the variant payload.
-    fn value_mut(&mut self) -> &mut Self::Value;
     /// Constructs a variant from its OpenCollection fields.
     fn from_parts(title: String, selected: bool, value: Self::Value) -> Self;
 }
@@ -112,10 +110,6 @@ impl BodyVariantItem for BodyVariant {
 
     fn value(&self) -> &Self::Value {
         &self.body
-    }
-
-    fn value_mut(&mut self) -> &mut Self::Value {
-        &mut self.body
     }
 
     fn from_parts(title: String, selected: bool, value: Self::Value) -> Self {
@@ -148,10 +142,6 @@ impl BodyVariantItem for GraphqlBodyVariant {
 
     fn value(&self) -> &Self::Value {
         &self.body
-    }
-
-    fn value_mut(&mut self) -> &mut Self::Value {
-        &mut self.body
     }
 
     fn from_parts(title: String, selected: bool, value: Self::Value) -> Self {
@@ -701,11 +691,5 @@ impl Request {
             }
         }
         Ok(cloned)
-    }
-
-    /// Returns the default GraphQL operation when converting a single body to variants.
-    #[must_use]
-    pub fn empty_graphql_operation() -> GraphqlOperation {
-        GraphqlOperation::default()
     }
 }

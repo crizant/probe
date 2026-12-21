@@ -1410,3 +1410,99 @@ fn locator_lookup_preserves_traversal_and_rejects_foreign_and_detached_keys() {
         assert!(loaded.request_selector(repository_key).is_some());
     }
 }
+
+#[test]
+fn first_body_variant_save_preserves_native_graphql_metadata_and_serializes_bodyless_http() {
+    let path = temporary_path("first-body-variant-save.yml");
+    fs::write(&path, concat!(
+        "opencollection: 1.0.0\ninfo: { name: Variants }\nbundled: true\nitems:\n",
+        "  - info: { name: Native, type: graphql }\n    graphql:\n      method: POST\n",
+        "      url: https://example.test/graphql\n      body: { query: 'query { a }', x-extra: original }\n",
+        "  - info: { name: HTTP, type: http }\n    http:\n      method: POST\n",
+        "      url: https://example.test/http\n",
+    )).unwrap();
+    let loaded = load_workspace(&path).unwrap();
+    let original = loaded
+        .workspace()
+        .request(loaded.request_key("items/0").unwrap())
+        .unwrap();
+    let mut draft = original.clone();
+    let (variants, _, _) = probe_core::promote_to_variants::<probe_core::GraphqlBodyVariant>(
+        original.selected_graphql().unwrap().cloned(),
+        "Original",
+        "Alternate",
+        probe_core::GraphqlOperation {
+            query: Some("query { b }".into()),
+            ..Default::default()
+        },
+        Some(0),
+        true,
+    )
+    .unwrap();
+    draft.kind = probe_core::RequestKind::Graphql {
+        body: Some(probe_core::GraphqlBody::Variants(variants)),
+    };
+    let update = RequestUpdate::between(Some(original), &draft).unwrap();
+    let disk_before = fs::read(&path).unwrap();
+    let wrong_protocol = loaded
+        .prepare_request_save("items/1", update.clone())
+        .unwrap();
+    assert!(matches!(
+        wrong_protocol.execute(),
+        Err(SaveError::Protocol(
+            probe_core::RequestProtocolError::NotGraphql
+        ))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), disk_before);
+    let invalid = RequestUpdate {
+        graphql_variant_origins: Some(probe_core::VariantOrigins::FromVariants(vec![Some(0)])),
+        ..update.clone()
+    };
+    let saved = loaded.prepare_request_save("items/0", invalid).unwrap();
+    assert!(
+        saved
+            .execute()
+            .unwrap_err()
+            .to_string()
+            .contains("number of variants")
+    );
+    assert_eq!(fs::read(&path).unwrap(), disk_before);
+    loaded
+        .prepare_request_save("items/0", update)
+        .unwrap()
+        .execute()
+        .unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let body = RequestBody::Variants(vec![probe_core::BodyVariant {
+        title: "First".into(),
+        selected: true,
+        body: Body::Raw(probe_core::RawBody {
+            kind: probe_core::RawBodyKind::Text,
+            data: "payload".into(),
+        }),
+    }]);
+    loaded
+        .update_request(
+            "items/1",
+            &RequestUpdate {
+                body: FieldPatch::Set(body.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let yaml: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let graphql = &yaml["items"][0]["graphql"]["body"];
+    assert!(graphql[0]["body"]["x-extra"].is_null());
+    assert_eq!(graphql[1]["body"]["x-extra"], "original");
+    let reloaded = load_workspace(&path).unwrap();
+    assert_eq!(
+        reloaded
+            .workspace()
+            .request(reloaded.request_key("items/1").unwrap())
+            .unwrap()
+            .http_body(),
+        Some(&body)
+    );
+    fs::remove_file(path).unwrap();
+}

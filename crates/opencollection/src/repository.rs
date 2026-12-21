@@ -1708,7 +1708,8 @@ pub(crate) fn apply_request_update(
                     details.get("body"),
                     body,
                     update.graphql_variant_origins.as_ref(),
-                );
+                )
+                .map_err(SaveError::Protocol)?;
                 details.insert(string_key("body"), merged);
             }
             FieldPatch::Clear => set_optional(details, "body", None),
