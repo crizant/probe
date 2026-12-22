@@ -49,6 +49,11 @@ Both interfaces use the same Rust application and domain layers.
 | Secret variables | OS credential store | Process environment (`--secret-provider env`) |
 | Basic, Bearer, and API Key authentication | Yes | Yes |
 | Postman and Yaak imports | Yes | Yes |
+| Postman environment import | Yes | — |
+| cURL import | Sidebar Add menu or File → Import From → cURL | `request import curl` |
+| Copy as cURL | Send menu | — |
+| HTTP and GraphQL body variants | Yes | `request variant`; `request run --variant` |
+| Client certificates (mTLS, PEM and PKCS#12) | Environment Manager | Yes |
 | Request and folder organization | Yes | Yes |
 | Response assertions | [Assertions editor and execution results](docs/ASSERTIONS.md#desktop) | Persisted declarations and `--assert` |
 | Dry runs and versioned JSON | — | `--dry-run`, `--json` |
